@@ -1,0 +1,7 @@
+.venv/
+.deps/
+__pycache__/
+data/
+runs/
+*.bundle
+/project_guidelines*.pdf
