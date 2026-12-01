@@ -29,7 +29,7 @@ python -m pip install -r requirements.txt
 python -c "import torch; print(torch.__version__, torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
 ```
 
-Run with `--device cuda` on the RTX 3070 to catch configuration issues early. Use batch size 32 initially. The smoke run uses three objects per category per official split to exercise the pipeline. Its accuracy has no benchmark interpretation.
+Run with `--device cuda` to catch configuration issues early. Use batch size 32 initially. The smoke run uses three objects per category per official split to exercise the pipeline. Its accuracy has no benchmark interpretation.
 
 ```sh
 python prepare.py --root data/ModelNet40 --out data/modelnet40-smoke --limit-per-class 3 --points 128 --k 16 32
