@@ -1,5 +1,14 @@
 # Spectral mesh classification
 
+## Todo
+- try using spectral energy signatures? as well as concat basis + coefficients?
+- binary classification (e.g. rough vs jagged) using transformer on experiemental version ( basis + coefficients (flatten & concat) ) vs baseline, which is transformer on raw data (3 * number of points)
+- try using modelnet or transformer
+- compare using k = large and small
+- compare training wall time & classification success rate
+
+
+
 Can a small set of mesh Laplacian coefficients retain enough geometry for classification while lowering the input size or training cost?
 
 ## Dataset
