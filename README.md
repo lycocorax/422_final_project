@@ -11,61 +11,50 @@
 
 Can a small set of mesh Laplacian coefficients retain enough geometry for classification while lowering the input size or training cost?
 
-## Dataset
+Progress and preliminary results: [REPORT.md](REPORT.md). Research plan: [PLAN.md](PLAN.md).
 
-Use **ModelNet40** for both the smoke run and main benchmark. Download the original `ModelNet40.zip` OFF archive and extract it under `data/`. Keep its official train/test folders. [Princeton ModelNet downloads](https://modelnet.cs.princeton.edu/download.html)
+## Data
 
-The expected layout is `data/ModelNet40/<category>/{train,test}/*.off`. The original meshes let us derive both representations from the same object. Using a point-only ModelNet package or ScanObjectNN for spectral inputs would require constructing a new point graph or reconstructing a surface. [PointNet data format](https://github.com/charlesq34/pointnet#usage) · [ScanObjectNN](https://hkust-vgd.github.io/scanobjectnn/)
+- **ModelNet40** (main benchmark): the original OFF archive with its official splits, `<root>/<class>/{train,test}/*.off`. `prepare.py` skips macOS `._*` files. [Princeton ModelNet downloads](https://modelnet.cs.princeton.edu/download.html)
+- **SHREC11 non-rigid** (30 classes x 20 watertight meshes): arranged as `data/shrec11/<class>/{train,test}` with a fixed random 10/10 split per class (seed 0), the split size used by MeshCNN and DiffusionNet.
 
-## Install on the workstation
+`data` and `runs` are symlinks to an external drive; caches and runs are large.
 
-Use Python 3.11 or 3.12 in a virtual environment. Check the NVIDIA driver with `nvidia-smi` and use the PyTorch selector to choose a compatible CUDA build for Linux. [PyTorch installation selector](https://pytorch.org/get-started/locally/)
-
-```sh
-python -m venv .venv
-source .venv/bin/activate
-# Run the CUDA PyTorch install command from the selector here.
-python -m pip install -r requirements.txt
-python -c "import torch; print(torch.__version__, torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
-```
-
-Run with `--device cuda` to catch configuration issues early. Use batch size 32 initially. The smoke run uses three objects per category per official split to exercise the pipeline. Its accuracy has no benchmark interpretation.
+## Install
 
 ```sh
-python prepare.py --root data/ModelNet40 --out data/modelnet40-smoke --limit-per-class 3 --points 128 --k 16 32
-python train.py --cache data/modelnet40-smoke --out runs/smoke-raw --model raw --epochs 1 --device cuda
-python train.py --cache data/modelnet40-smoke --out runs/smoke-coeff --model coeff --k 32 --epochs 1 --device cuda
-python train.py --cache data/modelnet40-smoke --out runs/smoke-recon --model recon --k 32 --epochs 1 --device cuda
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+git clone --depth 1 https://github.com/nmwsharp/diffusion-net .deps/diffusion-net   # DiffusionNet baseline
+python -m pytest tests                                                            # operator checks on a sphere
 ```
 
-## Run the benchmark
+PTv3 and Utonia come from the `point-transformer-v3` package (pure PyTorch, runs on CUDA, MPS and CPU). Utonia weights download from Hugging Face on first use (CC BY-NC 4.0); set `HF_HOME` to choose the cache folder. `--device auto` picks CUDA, then MPS, then CPU.
+
+## Pipeline
 
 ```sh
-python prepare.py --root data/ModelNet40 --out data/modelnet40-paired
-python train.py --cache data/modelnet40-paired --out runs/raw1024-s42 --model raw --device cuda
-python train.py --cache data/modelnet40-paired --out runs/raw32-s42 --model raw --points 32 --device cuda
-python train.py --cache data/modelnet40-paired --out runs/coeff32-s42 --model coeff --k 32 --device cuda
-python train.py --cache data/modelnet40-paired --out runs/recon32-s42 --model recon --k 32 --device cuda
+# 1. Cache raw points, spectral coefficients, reconstructions and invariant features.
+python prepare.py --root <ModelNet40> --out data/mn40-points                       # robust point-cloud Laplacian
+python prepare.py --root data/shrec11 --out data/shrec11-cotan --laplacian cotan  # mesh cotangent Laplacian
+# 2. Extra inputs for two baselines.
+python utonia_features.py --cache data/mn40-points        # frozen Utonia, mean+max pooled
+python diffusion_ops.py --cache data/mn40-points          # DiffusionNet operators
+# 3. Train (--model network, --input representation).
+python train.py --cache data/mn40-points --out runs/x --model mlp --input all --k 32 --test
+# 4. Robustness and latency on another cache's test split.
+python prepare.py --root <ModelNet40> --out data/mn40-test-rotate --splits test --perturb rotate
+python evaluate.py --run runs/x --cache data/mn40-test-rotate
+# 5. Whole grid (resumable) and the report tables and figures.
+python experiments.py --only E1 E2 E3 E4 E5 E6 E6eval E8
+python analyze.py          # results/summary.md and figures
 ```
 
-| Run | Classifier input | What it measures |
-| --- | --- | --- |
-| `raw` | 1,024 XYZ points | Full-input PointNet-style reference |
-| `raw --points 32` | 32 XYZ points | Same 96 scalar inputs as the 32-mode coefficients |
-| `coeff --k 32` | 32 ordered XYZ coefficient triples | Direct classification with a two-hidden-layer MLP |
-| `recon --k 32` | 1,024 sampled XYZ points on a 32-mode reconstruction | Geometry loss at a fixed point count with the same classifier as `raw` |
+**Laplacians.** ModelNet40 meshes are triangle soups: in a 60-mesh sample, the median mesh had 240 disconnected pieces (maximum 39,472) and 62 to 150k vertices. A mesh Laplacian then has one zero mode per piece. The main cache therefore builds the Sharp-Crane robust Laplacian on the 1,024 sampled surface points (`--laplacian points`). The raw, coefficient and reconstruction inputs then describe exactly the same points. `points-graph` keeps the same neighbors with unit weights (connectivity only, as in Karni-Gotsman). `graph`, `cotan` and `robust` build on the mesh vertices, for clean meshes such as SHREC11.
 
-Run the validation sweep at `k = 16, 32, 64, 128`. Compare full raw, size-matched raw, coefficients and reconstruction. Fix the validation split and vary the training seed, for example 42, 43 and 44. Select configurations on validation, then rerun them with `--test` and fresh output directories. Run directories contain weights and JSON metrics. Set the acceptable accuracy gap before viewing test results. [PointNet architecture reference](https://arxiv.org/abs/1612.00593)
+**Representations** (PLAN.md, section 6): `raw` points (R0), `recon` low-pass reconstruction with k modes (R1), `coeff` k x 3 coefficients (R2), `dna` log eigenvalues and `heat` log heat trace (R3), `hks` pooled heat kernel signature (R4), `energy` band energies (R5), `invariant` = R3+R4+R5 and `all` = R2+R3+R4+R5 (R6), `tokens` one token per mode, `utonia` frozen features. Geometric Laplacians use unit area, so eigenvalues follow `lam_j ~ 4 pi j` for every shape. Heat times and band edges are derived from that, so they are the same for every shape.
 
-The manifest logs preparation wall time, per-mesh raw and spectral time, failures, topology statistics, and paired surface RMSE. Training metrics include input float count, parameter count, summed training-loop time including host-to-device transfers, per-class accuracy, and confusion matrices. Validation and checkpoint I/O are outside the training timer. Compare timings on the same workstation and include spectral preprocessing for any end-to-end cost claim. Inspect the failure list and class counts before using `--allow-skipped`; that flag limits conclusions to the successfully processed subset. A partial cache from an interrupted preparation needs a fresh output directory.
-
-## Spectral representation
-
-The pipeline removes degenerate faces, welds exact duplicate vertices, centers and scales the geometry, and constructs the unweighted graph Laplacian **L = D − A** from triangular edges. It computes the lowest positive modes and projects XYZ onto the basis. Each coefficient vector is divided by the square root of the mesh's vertex count. The sign convention makes the largest-magnitude coordinate projection positive. Eigenvalue ties and topology changes can still alter or rotate the basis, and very small meshes use zero padding to reach the requested input size. [Karni and Gotsman, Spectral Compression of Mesh Geometry](https://www.cs.jhu.edu/~misha/ReadingSeminar/Papers/Karni00.pdf)
-
-For the course connection, use orthogonal projection and the relationship between SVD and eigendecomposition for a symmetric positive semidefinite matrix. Show that `xᵀLx = Σ_(i,j)∈E (x_i − x_j)²`. This identity explains why low-eigenvalue modes vary slowly across edges and why truncation can remove fine shape details.
-
-Each connected component has a constant mode. Reconstruction restores its mean position and uses the original mesh topology and the same sampled faces and barycentric weights as the raw branch. The coefficient MLP sees only the positive-mode coefficients. A reconstruction-versus-raw comparison measures the effect of low-pass filtering given topology and component offsets. The reconstruction point count and the coefficient float count measure classifier inputs. For a follow-up, test tessellation sensitivity by changing triangulation before recomputing the spectral inputs. If coefficients are unstable, consider the reconstruction branch or aggregated energy across groups of nearly equal eigenvalues.
+**Models** (`models.py`): `mlp` (3 x 256, LayerNorm, dropout 0.2), `linear` probe, `tokens` (spectral token transformer, 4 x 128), `pointnet` (the original shared MLP + max pool), `pointnet2` (SSG), `dgcnn` (k = 20), `transformer` (points as tokens, 6 x 256, 8 heads, SDPA), `ptv3` (PTv3 encoder trained from scratch, xyz features, 2 cm grid, patch 128), `diffusionnet` (reference implementation on the point cloud, xyz input, 4 x 128). Training uses AdamW with warmup and cosine decay. Point inputs get random scaling in [2/3, 3/2] and a shift in [-0.2, 0.2]. The checkpoint with the best validation mean class accuracy is kept.
 
 ## Published and pretrained comparisons
 

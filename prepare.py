@@ -1,16 +1,39 @@
-"""Build a paired cache from a ModelNet-style OFF directory."""
+"""Build a paired cache from a ModelNet-style OFF directory.
+
+Every cached object holds the raw surface samples and spectral inputs derived from
+the same object. Two Laplacian sources are available:
+
+- points (default for ModelNet40): the Sharp-Crane robust Laplacian of the sampled
+  points themselves (``points``), or the unweighted graph Laplacian with the same
+  neighbors (``points-graph``). Raw, coefficient and reconstruction inputs then
+  describe exactly the same point set.
+- mesh: ``graph`` (L = D - A), ``cotan`` or ``robust`` on the mesh vertices. Use it
+  for clean manifold meshes; most ModelNet40 meshes are triangle soups with hundreds
+  of disconnected pieces.
+"""
+
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")  # one BLAS thread per worker process
 
 import argparse
 import hashlib
 import json
 import time
+from multiprocessing import Pool
 from pathlib import Path
 
 import numpy as np
+import scipy.sparse as sp
 import trimesh
-from scipy.sparse import coo_matrix, diags, eye
 from scipy.sparse.csgraph import connected_components
-from scipy.sparse.linalg import eigsh
+from scipy.spatial.transform import Rotation
+
+import cache
+import spectral
+
+POINT_LAPLACIANS = ("points", "points-graph")
+GEOMETRIC = ("cotan", "robust", "points")  # unit-area eigenvalues: invariant features are meaningful
 
 
 def read_mesh(path):
@@ -23,7 +46,7 @@ def read_mesh(path):
 
     # Weld exactly equal vertices, drop zero-area faces, and discard unused vertices.
     xyz, inverse = np.unique(xyz, axis=0, return_inverse=True)
-    faces = inverse[faces]
+    faces = inverse.ravel()[faces]
     triangles = xyz[faces]
     area = np.linalg.norm(
         np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]),
@@ -41,56 +64,133 @@ def read_mesh(path):
 
 
 def surface_samples(xyz, faces, count, rng):
+    """Area-uniform samples: the selected faces (count, 3) and barycentric weights (count, 3)."""
     triangles = xyz[faces]
     weights = np.linalg.norm(
         np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]),
         axis=1,
     )
-    selected = faces[rng.choice(len(faces), count, p=weights / weights.sum())]
+    chosen = rng.choice(len(faces), count, p=weights / weights.sum())
     s, t = rng.random((2, count))
     s = np.sqrt(s)
     weights = np.stack([1 - s, s * (1 - t), s * t], axis=1)
-    return selected, weights
+    return faces[chosen], weights
 
 
-def spectrum(xyz, faces, k, rng):
-    edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
-    edges = np.unique(np.sort(edges, axis=1), axis=0)
-    src, dst = edges.T
-    graph = coo_matrix(
-        (np.ones(2 * len(edges)), (np.r_[src, dst], np.r_[dst, src])),
-        shape=(len(xyz), len(xyz)),
-    ).tocsr()
-    components, labels = connected_components(graph, directed=False)
-    # Keep every component. Its constant mode carries its position in the mesh.
-    constants = np.zeros((components, 3))
-    np.add.at(constants, labels, xyz)
-    sizes = np.bincount(labels)
-    offsets = constants[labels] / sizes[labels, None]
-    coeff = np.zeros((k, 3))
-    basis = np.zeros((len(xyz), 0))
-    modes = min(k, len(xyz) - components)
-    if modes:
-        laplacian = diags(graph.sum(axis=1).A1) - graph
-        if len(xyz) <= max(256, 2 * (modes + components)):
-            values, vectors = np.linalg.eigh(laplacian.toarray())
-        else:
-            # A slight diagonal shift avoids singular factorization at zero.
-            values, vectors = eigsh(
-                laplacian + 1e-6 * eye(len(xyz), format="csr"),
-                k=modes + components, sigma=0, which="LM",
-                v0=rng.standard_normal(len(xyz)),
-            )
-        order = np.argsort(values)
-        basis = vectors[:, order[components:components + modes]]
-        projection = basis.T @ (xyz - offsets)
+def face_normals(xyz, selected):
+    n = np.cross(xyz[selected[:, 1]] - xyz[selected[:, 0]], xyz[selected[:, 2]] - xyz[selected[:, 0]])
+    return n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+
+
+def spectrum(X, C, M, k, rng, features):
+    """Eigenpairs of C phi = lam M phi and the coefficients of X (rows = vertices or points).
+
+    Returns stored coefficients (k, 3, RMS units), unscaled projections, the basis,
+    per-component offsets, positive eigenvalues (k,), the component count and the
+    invariant feature dict (or None)."""
+    ncomp, labels = connected_components(C != 0, directed=False)
+    # Each connected component has a constant mode. Its M-weighted mean carries
+    # the component's position, so keep it as an offset.
+    mass = np.bincount(labels, weights=M)
+    means = np.stack([np.bincount(labels, weights=M * X[:, j]) for j in range(3)], axis=1)
+    offsets = (means / mass[:, None])[labels]
+    coeff, lam = np.zeros((k, 3)), np.zeros(k)
+    basis, projection, extra = np.zeros((len(X), 0)), np.zeros((0, 3)), None
+    modes = min(k, len(X) - ncomp)
+    if modes > 0:
+        values, vectors = spectral.eigenpairs(C, M, modes + ncomp, rng)
+        basis = vectors[:, ncomp:]
+        projection = spectral.spectral_coeffs(X - offsets, M, basis)
         # Resolve individual sign ambiguity via the largest coordinate projection.
         pivot = np.argmax(np.abs(projection), axis=1)
         sign = np.where(projection[np.arange(modes), pivot] < 0, -1.0, 1.0)
         basis *= sign
-        coeff[:modes] = projection * sign[:, None]
-    # Scale with mesh size so coefficients have RMS rather than total-energy units.
-    return coeff / np.sqrt(len(xyz)), basis, offsets, components
+        projection *= sign[:, None]
+        coeff[:modes] = projection
+        lam[:modes] = values[ncomp:]
+        if features:
+            extra = spectral.invariant_features(values, vectors, M, projection, ncomp, k)
+    # Divide by sqrt(sum M) so coefficients have RMS rather than total-energy units
+    # (sqrt(count) for unweighted Laplacians, 1 for unit-area geometric ones).
+    return coeff / np.sqrt(M.sum()), projection, basis, offsets, lam, ncomp, extra
+
+
+def perturbation(spec):
+    """Parse --perturb: none, rotate, noise:<sigma> or holes:<radius>."""
+    kind, _, value = spec.partition(":")
+    if kind not in ("none", "rotate", "noise", "holes") or (kind in ("noise", "holes")) != bool(value):
+        raise ValueError(f"unknown perturbation {spec!r}; use none, rotate, noise:<sigma> or holes:<radius>")
+    return kind, float(value) if value else 0.0
+
+
+def process(task):
+    index, path, relative, split, label, args = task
+    seed = int.from_bytes(hashlib.sha256(relative.encode()).digest()[:8], "little")
+    rng = np.random.default_rng([args.seed, seed])
+    kind, amount = perturbation(args.perturb)
+    try:
+        start = time.perf_counter()
+        xyz, faces = read_mesh(path)
+        load_seconds = time.perf_counter() - start
+        start = time.perf_counter()
+        if kind == "rotate":
+            xyz = xyz @ Rotation.random(random_state=rng.integers(2**32)).as_matrix().T
+        # Holes: oversample, then drop every sample within `amount` of a random sample.
+        count = args.points * (4 if kind == "holes" else 1)
+        selected, weights = surface_samples(xyz, faces, count, rng)
+        if kind == "holes":
+            raw = np.einsum("pi,pij->pj", weights, xyz[selected])
+            keep = np.linalg.norm(raw - raw[rng.integers(count)], axis=1) > amount
+            if keep.sum() < args.points:
+                raise ValueError("hole removed too much of the surface")
+            keep = np.flatnonzero(keep)[:args.points]
+            selected, weights = selected[keep], weights[keep]
+        raw = np.einsum("pi,pij->pj", weights, xyz[selected])
+        if kind == "noise":
+            raw = raw + amount * rng.standard_normal(raw.shape)
+        samples = {"raw": raw, "normal": face_normals(xyz, selected)}
+        sample_seconds = time.perf_counter() - start
+
+        start = time.perf_counter()
+        k = max(args.k)
+        if args.laplacian in POINT_LAPLACIANS:
+            X = raw
+            C, M = spectral.point_cloud_laplacian(raw)
+        else:
+            X = xyz
+            if args.laplacian == "graph":
+                C, M = spectral.graph_laplacian(len(xyz), faces)
+            else:
+                build = spectral.cotan_laplacian if args.laplacian == "cotan" else spectral.robust_laplacian
+                C, M = build(xyz, faces)
+        if args.laplacian == "points-graph":
+            C, M = spectral.unweighted_like(C), np.ones(len(X))
+        elif args.laplacian != "graph":
+            # Stiffness is scale-free in 2D; dividing the areas by the total area gives the
+            # spectrum of the unit-area surface.
+            M = M / M.sum()
+        coeff, projection, basis, offsets, lam, ncomp, extra = spectrum(
+            X, C, M, k, rng, args.laplacian in GEOMETRIC,
+        )
+        samples.update(coeff=coeff, eigenvalues=lam, **(extra or {}))
+        errors = {}
+        for kk in args.k:
+            recon = offsets + basis[:, :kk] @ projection[:kk]
+            if args.laplacian not in POINT_LAPLACIANS:
+                recon = np.einsum("pi,pij->pj", weights, recon[selected])
+            samples[f"recon_{kk}"] = recon
+            errors[str(kk)] = float(np.sqrt(np.mean(np.sum((raw - recon) ** 2, axis=1))))
+        spectral_seconds = time.perf_counter() - start
+    except Exception as exc:  # noqa: BLE001 - one bad mesh must not stop a 12k-mesh run
+        return index, None, {"mesh": relative, "error": f"{type(exc).__name__}: {exc}"}, None
+    samples = {name: a.astype(np.float32) for name, a in samples.items()}
+    return index, {
+        "mesh": relative, "split": split, "label": label,
+        "vertices": len(xyz), "faces": len(faces), "components": int(ncomp),
+        "available_modes": basis.shape[1], "load_seconds": load_seconds,
+        "sample_seconds": sample_seconds, "spectral_seconds": spectral_seconds,
+        "reconstruction_rmse": errors,
+    }, None, samples
 
 
 def prepare(args):
@@ -98,69 +198,65 @@ def prepare(args):
         raise ValueError("use positive point counts and distinct positive k values")
     if args.limit_per_class is not None and args.limit_per_class < 1:
         raise ValueError("limit per class must be positive")
+    perturbation(args.perturb)
     if args.out.exists():
         raise FileExistsError(f"choose a new cache directory: {args.out}")
     classes = sorted(p.name for p in args.root.iterdir() if (p / "train").is_dir())
     if len(classes) < 2:
         raise ValueError("expected <root>/<class>/{train,test}/*.off for at least two classes")
-    records, failures = [], []
-    args.out.mkdir(parents=True)
-    start = time.perf_counter()
+    tasks = []
     for label, category in enumerate(classes):
-        for split in ("train", "test"):
-            files = sorted((args.root / category / split).glob("*.off"))
+        for split in args.splits:
+            # Skip macOS AppleDouble files (._name.off) on external drives.
+            files = sorted(p for p in (args.root / category / split).glob("*.off") if not p.name.startswith("._"))
             if args.limit_per_class:
                 files = files[:args.limit_per_class]
             for path in files:
-                relative = path.relative_to(args.root).as_posix()
-                seed = int.from_bytes(hashlib.sha256(relative.encode()).digest()[:8], "little")
-                rng = np.random.default_rng([args.seed, seed])
-                try:
-                    raw_start = time.perf_counter()
-                    xyz, faces = read_mesh(path)
-                    selected, weights = surface_samples(xyz, faces, args.points, rng)
-                    samples = {"raw": np.einsum("pi,pij->pj", weights, xyz[selected])}
-                    raw_seconds = time.perf_counter() - raw_start
-                    spectral_start = time.perf_counter()
-                    coeff, basis, offsets, components = spectrum(xyz, faces, max(args.k), rng)
-                    samples["coeff"] = coeff
-                    projection = coeff[:basis.shape[1]] * np.sqrt(len(xyz))
-                    errors = {}
-                    for k in args.k:
-                        reconstructed = offsets + basis[:, :k] @ projection[:k]
-                        samples[f"recon_{k}"] = np.einsum("pi,pij->pj", weights, reconstructed[selected])
-                        errors[str(k)] = float(np.sqrt(np.mean(np.sum(
-                            (samples["raw"] - samples[f"recon_{k}"]) ** 2, axis=1
-                        ))))
-                    spectral_seconds = time.perf_counter() - spectral_start
-                except (ValueError, IndexError, RuntimeError, OSError, np.linalg.LinAlgError) as exc:
-                    failures.append({"mesh": relative, "error": f"{type(exc).__name__}: {exc}"})
-                    print(f"Skipping {relative}: {exc}", flush=True)
-                    continue
-                filename = f"{len(records):06d}.npz"
-                np.savez(args.out / filename, **{name: a.astype(np.float32) for name, a in samples.items()})
-                records.append({
-                    "mesh": relative, "split": split, "label": label, "file": filename,
-                    "vertices": len(xyz), "components": components, "available_modes": basis.shape[1],
-                    "raw_seconds": raw_seconds, "spectral_seconds": spectral_seconds,
-                    "reconstruction_rmse": errors,
-                })
-            print(f"{category}/{split}: {len(records)} cached so far", flush=True)
+                tasks.append((len(tasks), path, path.relative_to(args.root).as_posix(), split, label, args))
+    args.out.mkdir(parents=True)
+    start = time.perf_counter()
+    records, arrays, failures = [None] * len(tasks), [None] * len(tasks), []
+    with Pool(args.workers) as pool:
+        for done, (index, record, failure, samples) in enumerate(pool.imap_unordered(process, tasks, chunksize=4), 1):
+            records[index], arrays[index] = record, samples
+            if failure:
+                failures.append(failure)
+                print(f"Skipping {failure['mesh']}: {failure['error']}", flush=True)
+            if done % 500 == 0 or done == len(tasks):
+                print(f"{done}/{len(tasks)} processed, {time.perf_counter() - start:.0f}s", flush=True)
+    kept = [i for i, r in enumerate(records) if r is not None]
+    for row, i in enumerate(kept):
+        records[i]["index"] = row
+    if kept:
+        cache.save_stacked(args.out / "arrays", [arrays[i] for i in kept])
     manifest = {
         "classes": classes, "points": args.points, "k": sorted(args.k), "seed": args.seed,
-        "limit_per_class": args.limit_per_class,
-        "records": records, "failures": failures, "wall_seconds": time.perf_counter() - start,
+        "limit_per_class": args.limit_per_class, "laplacian": args.laplacian,
+        "perturb": args.perturb, "splits": args.splits, "workers": args.workers,
+        "records": [records[i] for i in kept], "failures": failures,
+        "wall_seconds": time.perf_counter() - start,
     }
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print(f"Cached {len(records)} meshes with {len(failures)} failures")
+    print(f"Cached {len(manifest['records'])} meshes with {len(failures)} failures")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--points", type=int, default=1024)
-    parser.add_argument("--k", type=int, nargs="+", default=[16, 32, 64, 128])
+    parser.add_argument("--k", type=int, nargs="+", default=[8, 16, 32, 64, 128])
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit-per-class", type=int)
+    parser.add_argument("--splits", nargs="+", default=["train", "test"], choices=["train", "test"])
+    parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    parser.add_argument(
+        "--laplacian", choices=["points", "points-graph", "graph", "cotan", "robust"], default="points",
+        help="points: robust Laplacian of the samples; points-graph: same neighbors, unit weights; "
+        "graph/cotan/robust: built on the mesh vertices",
+    )
+    parser.add_argument(
+        "--perturb", default="none",
+        help="robustness test sets: none, rotate, noise:<sigma>, holes:<radius> (unit-sphere units)",
+    )
     prepare(parser.parse_args())
