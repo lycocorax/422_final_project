@@ -52,6 +52,13 @@ The experimental branch already has a spectral-token transformer over eigenvalue
 - [ ] **Efficiency.** On the same hardware and precision, record trainable parameters, model bytes, input/cache bytes, preprocessing time including eigendecomposition, training wall time and time per epoch, and inference latency with and without preprocessing. Include validation and I/O in total run time or state their exclusion. Plot test accuracy against parameters and training time, and show where preprocessing changes the ranking. Record batch size and optionally peak memory.
 - [ ] **External comparison.** Include an appropriate published ModelNet40 method and describe differences in preprocessing, pretraining, and test-time voting. Use a same-split local reference from the branch if practical. Prioritize the four models, diffusion ablation, and reproducible reporting over the branch's full experiment grid. If compute is tight, narrow the validation sweep first and report the exact number of completed seeds.
 
+## Stretch goal · Mesh Laplacian comparison
+
+- [ ] Compare the unweighted mesh graph Laplacian (`graph`, `L = D - A`) with the cotangent mesh Laplacian (`cotan`) on clean meshes such as the SHREC11 subset already set up on the experimental branch. Use the same vertices, faces, and split for both. Keep the raw XYZ MLP as a reference and use the same eigenpair MLP architecture for both Laplacian variants.
+- [ ] Keep the eigenpair input size fixed across objects. Compute both bases on the mesh vertices, then interpolate each of the first `k` positive mode functions at the same `N` surface samples using the same faces and barycentric weights. Feed those sampled mode values and their eigenvalues to the MLP. Use the same `k`, sample order, training budget and seeds. Record the mass and eigenvector normalization conventions, since the cotangent pipeline changes both weights and the mass matrix. Compare overall and mean per-class accuracy and preprocessing time. Report results as a comparison of the two operator pipelines.
+
+The experimental branch already has both mesh operator options in `prepare.py`, but the eigenpair MLP still needs an input adapter for sampled mode values. The existing DiffusionNet path builds a robust point-cloud Laplacian from sampled XYZ. A mesh cotangent comparison uses face connectivity, so it is a separate experiment from the main point-cloud-only benchmark.
+
 ## Report and submission checklist
 
 Based on the [CSE 422 project guidelines](project_guidelines%20%281%29.pdf).
