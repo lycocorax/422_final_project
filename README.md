@@ -1,4 +1,4 @@
-# Spectral mesh classification
+# Point-cloud classification with spectral encoders
 
 ## Todo
 - try using spectral energy signatures? as well as concat basis + coefficients?
@@ -10,6 +10,61 @@
 
 
 Can a small set of mesh Laplacian coefficients retain enough geometry for classification while lowering the input size or training cost?
+Given a point cloud of one object, predict its class. We want to measure which shape cues survive Laplacian-based processing and whether spectral models offer a useful trade-off between classification accuracy, model size, and training time.
+
+## Repository status
+
+Snapshot from the locally recorded Git refs on Dec. 8, 2026. The remote could not be queried from this workspace.
+
+| Ref | State |
+| --- | --- |
+| `main` (`3b94f3a`) | Local checkout. `prepare.py` builds a paired ModelNet40 cache from meshes. `train.py` supports raw points and low-pass reconstructions with a PointNet-style classifier, plus a coefficient MLP. |
+| `origin/main` (`69e879e`) | Three commits ahead of local `main`. The net change is preliminary TODOs and device wording in the README. |
+| `origin/spectral-experiments` (`1de57ce`) | One commit ahead of recorded `origin/main`. Adds point-cloud Laplacians, spectral inputs, more models, evaluation and experiment scripts, operator tests, and draft `PLAN.md` and `REPORT.md`. Use this as the starting point for implementation. |
+
+The experimental branch's report records a full ModelNet40 cache and preliminary single-seed runs. For example, PointNet-style accuracy was 83.5% on raw XYZ and 83.1% on 32-mode reconstructions. These runs motivate the reconstruction control below. The report also records MPS timings and larger sweeps still pending. The caches and runs live outside Git and need to be recovered or rebuilt.
+
+## Target models
+
+All four pipelines take the same fixed-size normalized XYZ point cloud and produce class logits and a predicted label. Use ModelNet40's OFF meshes as a source of sampled points, with no mesh connectivity at model input time. Build Laplacians from those same sampled points using the experimental branch's robust point-cloud operator.
+
+| Model | Input to the network | Implementation status on `spectral-experiments` |
+| --- | --- | --- |
+| Raw MLP | Flattened XYZ, length `3N` | Reuse the MLP, add raw XYZ to its allowed input routes, and verify training and evaluation. |
+| PointNet | `N × 3` XYZ | Reuse the existing PointNet-style shared MLP and max pooling. |
+| Diffusion Transformer | Per-point features with learned spectral heat diffusion | Proposed classification model. Reuse the spectral operators and attention block. Apply learned diffusion to point features, then self-attention and permutation-invariant pooling. Verify an otherwise identical diffusion-off model. |
+| Eigenpair MLP | `[eigenvalues, flatten(eigenvectors)]`, length `k + Nk` | Reuse the MLP and eigensolver. Add an input adapter and cache the first `k` positive eigenvectors aligned to the XYZ rows, with the associated eigenvalues and a documented padding rule. Check reuse of the existing DiffusionNet operator cache where the operator, ordering, and precision agree. |
+
+The experimental branch already has a spectral-token transformer over eigenvalues, XYZ projection coefficients and energy, plus separate DiffusionNet and raw-point transformer models. The proposed Diffusion Transformer combines learned diffusion with attention. The eigenpair MLP consumes eigenvectors directly, while the existing coefficient MLP uses their projections of XYZ. At `N = 1024` and `k = 32`, eigenpairs have 32,800 input values versus 3,072 for raw XYZ. Measure actual model size and costs before making compactness claims.
+
+## Implementation checklist
+
+- [ ] Bring the experimental branch's pipeline and this plan into the working branch. Locate the existing caches and run artifacts, then reproduce a small end-to-end run.
+- [ ] Freeze common point sampling, normalization, sample IDs, and stratified validation indices from the official training split. Use separate split and training seeds. Verify that all four models see identical object IDs and labels. Use the same augmentation policy for all four, starting with augmentation off for cached spectra.
+- [ ] Wire up raw MLP and eigenpair MLP inputs and the Diffusion Transformer. Use deterministic point ordering for flattened inputs, document the eigenvector sign convention and how padded modes are handled, and reuse train-only normalization. Verify that prediction and perturbation evaluation rebuild or load features using the same point ordering as training.
+- [ ] Check eigensolver residuals and mass orthogonality, padding and cache alignment, logits and gradients for each model, diffusion at zero time, and permutation behavior of the pooled models. Log configuration, seeds, versions, device, cache provenance and failures with each run.
+
+## Experiment checklist
+
+- [ ] **Main benchmark.** Run four-way ModelNet40 classification at a common point count (start at 1,024). Use the same splits, comparable tuning and training budgets, and validation-selected checkpoints. Aim for three training seeds per finalist with fixed validation indices. Report mean and standard deviation for overall and mean per-class test accuracy. Keep test data out of configuration selection.
+- [ ] **Ablations.** Start with a validation sweep at `k = 16, 32, 64` for the spectral models and run the transformer with and without diffusion at matched width and depth. Compare eigenvalues-only with full eigenpairs and add a coefficient MLP if compute permits. Report the parameter increase from concatenation and, if feasible, include a parameter-matched raw/eigenpair MLP comparison. Compare PointNet on raw XYZ and low-pass XYZ at the same point count to isolate filtering from architecture.
+- [ ] **Shape cues.** Use per-class accuracy and confusion matrices to see which distinctions change. Pick a small, predeclared set of examples or class pairs with a documented hypothesis about coarse silhouette versus fine parts. Plot paired raw and reconstructed clouds and predictions. Perturb the same test objects with resampling or a point-row permutation, recompute the spectral inputs as appropriate, and measure accuracy drops. Sign flips and rotations within repeated eigenspaces are additional tests for eigenvector sensitivity. Use qualitative binary classification or a labeled roughness probe as an optional diagnostic, with controlled labels and object-level splits if trained separately.
+- [ ] **Efficiency.** On the same hardware and precision, record trainable parameters, model bytes, input/cache bytes, preprocessing time including eigendecomposition, training wall time and time per epoch, and inference latency with and without preprocessing. Include validation and I/O in total run time or state their exclusion. Plot test accuracy against parameters and training time, and show where preprocessing changes the ranking. Record batch size and optionally peak memory.
+- [ ] **External comparison.** Include an appropriate published ModelNet40 method and describe differences in preprocessing, pretraining, and test-time voting. Use a same-split local reference from the branch if practical. Prioritize the four models, diffusion ablation, and reproducible reporting over the branch's full experiment grid. If compute is tight, narrow the validation sweep first and report the exact number of completed seeds.
+
+## Report and submission checklist
+
+Based on the [CSE 422 project guidelines](project_guidelines%20%281%29.pdf).
+
+- [ ] **Proposal.** One page with team members, chosen paper and target result, the extension, datasets and compute, and one risk with a fallback. Confirm the Nov. 13, 11:59 p.m. Canvas submission.
+- [ ] **Report.** Submit on Canvas by Dec. 11 at 11:59 p.m. Use 5–10 pages, 11-point font, a single column and one-inch margins. References are outside the page count. LaTeX is recommended. End with a contribution statement for a two-person team and the AI usage note required by course policy.
+- [ ] **Report content.** Open with the problem, motivation and related work. Explain the course connection through symmetric positive semidefinite eigendecomposition and SVD, orthogonal projection, and the graph Dirichlet energy identity. For the mass-weighted operator, explain `Cφ = λMφ` and mass orthogonality. Connect low modes to smooth variation, truncation to lost detail, and heat diffusion to `exp(-tλ)`. Describe all four pipelines and justify the controls, splits and metrics. Include an accuracy/cost table, a mode-count plot, ablation results, per-class or qualitative examples, and an interpretation of limitations such as sampling, basis instability and preprocessing costs.
+- [ ] **Code.** Submit one ZIP on Canvas with code, setup steps and an exact command to regenerate every report figure and table. Verify the commands from a clean checkout. Link to datasets and model weights and keep those large files out of the ZIP.
+- [ ] **Presentation.** Confirm the in-person slot with Jerry during the week of Dec. 7 or the following week. Plan about 12 minutes of talk plus questions within the 15-minute slot. Both partners should present. Cover the course tool, strongest controlled result, and the accuracy/cost trade-off.
+
+## Running the local scaffold
+
+The commands below apply to the current local `main` scaffold. In these commands, `--model raw` selects the PointNet-style baseline. The experimental branch uses separate `--model` and `--input` arguments.
 
 ## Dataset
 
