@@ -8,39 +8,49 @@ The experimental pipeline from `origin/spectral-experiments` (`1de57ce`) is inte
 
 ## Target models
 
-All four pipelines take the same fixed-size normalized XYZ point cloud and produce class logits and a predicted label. Use ModelNet40's OFF meshes as a source of sampled points, with no mesh connectivity at model input time. Build Laplacians from those same sampled points using the experimental branch's robust point-cloud operator.
+The current experiment plan lives in this README on branch `train`. `PLAN.md` contains the older, broader grid and `REPORT.md` contains historical preliminary runs. Current timing changes and the `coeff-dna` input require the updated files from this branch. Full CUDA smoke tests remain pending on the workstation.
 
-| Model | Input to the network | Implementation status |
+Use the same ModelNet40 objects and 1,024 sampled points per object. The main spectral paths build operators on those points. Utonia's current extraction code also uses sampled surface normals from the source mesh. Disclose this extra input and its pretrained weights in the comparison.
+
+| Input family | Model | Training route |
 | --- | --- | --- |
-| Raw MLP | Flattened XYZ, length `3N` | Reuse the MLP, add raw XYZ to its allowed input routes, and verify training and evaluation. |
-| PointNet | `N × 3` XYZ | Reuse the existing PointNet-style shared MLP and max pooling. |
-| Diffusion Transformer | Per-point features with learned spectral heat diffusion | Proposed classification model. Reuse the spectral operators and attention block. Apply learned diffusion to point features, then self-attention and permutation-invariant pooling. Verify an otherwise identical diffusion-off model. |
-| Eigenpair MLP | `[eigenvalues, flatten(eigenvectors)]`, length `k + Nk` | Reuse the MLP and eigensolver. Add an input adapter and cache the first `k` positive eigenvectors aligned to the XYZ rows, with the associated eigenvalues and a documented padding rule. Check reuse of the existing DiffusionNet operator cache where the operator, ordering, and precision agree. |
+| XYZ | Frozen Utonia encoder with a trainable linear classification head | `--model linear --input utonia` after running `utonia_features.py` |
+| XYZ | PointNet-style shared MLP with max pooling | `--model pointnet --input raw` |
+| Point-cloud Laplacian | DiffusionNet using XYZ and cached diffusion operators | `--model diffusionnet --input diffusion` after running `diffusion_ops.py` |
+| Point-cloud Laplacian | Spectral MLP | `--model mlp --input coeff` and `--model mlp --input coeff-dna` |
 
-The experimental branch already has a spectral-token transformer over eigenvalues, XYZ projection coefficients and energy, plus separate DiffusionNet and raw-point transformer models. The proposed Diffusion Transformer combines learned diffusion with attention. The eigenpair MLP consumes eigenvectors directly, while the existing coefficient MLP uses their projections of XYZ. At `N = 1024` and `k = 32`, eigenpairs have 32,800 input values versus 3,072 for raw XYZ. Measure actual model size and costs before making compactness claims.
+All four predict the same 40 ModelNet40 categories. PointNet learns from an `N x 3` XYZ array. Utonia consumes XYZ, one normal vector per point, and zero placeholder colors, then produces a frozen mean-and-max-pooled embedding whose linear head learns the classes. DiffusionNet learns from XYZ using mass weights, eigenpairs and gradient operators computed on those same points. The MLP learns from a flattened `3k` or `4k` feature vector. Each model produces 40 class scores, and argmax gives the predicted label.
 
-## Implementation checklist
+The cache's normals are unit vectors perpendicular to the source triangle at each sampled point. `prepare.py` computes them from the triangle-edge cross product and saves them as `arrays/normal.npy`. They provide local surface orientation. A point-only deployment would need to estimate normals from neighboring points and include that estimation cost. The current Utonia benchmark uses the saved mesh normals, so report that input advantage.
 
-- [x] Integrate the experimental pipeline into local `main`.
-- [ ] Locate the existing caches and run artifacts, then reproduce a small end-to-end run.
-- [ ] Freeze common point sampling, normalization, sample IDs, and stratified validation indices from the official training split. Use separate split and training seeds. Verify that all four models see identical object IDs and labels. Use the same augmentation policy for all four, starting with augmentation off for cached spectra.
-- [ ] Wire up raw MLP and eigenpair MLP inputs and the Diffusion Transformer. Use deterministic point ordering for flattened inputs, document the eigenvector sign convention and how padded modes are handled, and reuse train-only normalization. Verify that prediction and perturbation evaluation rebuild or load features using the same point ordering as training.
-- [ ] Check eigensolver residuals and mass orthogonality, padding and cache alignment, logits and gradients for each model, diffusion at zero time, and permutation behavior of the pooled models. Log configuration, seeds, versions, device, cache provenance and failures with each run.
+Compare accuracy on identical object splits and inference latency at a clearly stated input boundary. For training, Utonia measures adaptation cost with pretrained weights already available, including feature extraction and head fitting. Its original encoder pretraining cost is outside this measurement. PointNet, DiffusionNet and the spectral MLP are trained from scratch. Show pretraining status and trainable versus frozen parameter counts beside the timings. Use the scratch-trained models for conclusions about learning efficiency from scratch, and Utonia for the practical accuracy and adaptation-cost reference.
+
+Use the first `k` positive Laplacian modes. Each mode contributes three XYZ projection coefficients, computed as `??MX`, where `M` contains point weights. The coefficient vector has `3k` entries. Appending the associated log eigenvalues gives `4k` entries and lets the model associate projection strength with spectral frequency. At `k = 32`, these inputs have 96 and 128 values. Flattened eigenvectors would contribute `Nk` entries tied to point order. Coefficients summarize geometry in each mode and can still change with pose, eigenvector sign, or rotations within nearly repeated eigenspaces.
+
+| Input | Meaning |
+| --- | --- |
+| `coeff` | Signed XYZ projections onto the retained modes. |
+| `coeff-dna` | The same projections plus one log eigenvalue per mode. Missing modes are zero-padded. |
+| `dna` | ShapeDNA, the sorted log eigenvalues alone. |
+| `heat` | Log heat trace at several diffusion times, summarizing decay over the spectrum. |
+| `hks` | Per-point heat kernel signatures summarized by their weighted mean, standard deviation and max at each diffusion time. |
+| `energy` | Squared XYZ projection magnitudes aggregated across frequency bands. |
+| `invariant` | ShapeDNA, heat trace, pooled HKS and band energy. |
+| `all` | Coefficients concatenated with the invariant summaries. |
 
 ## Experiment checklist
 
-- [ ] **Main benchmark.** Run four-way ModelNet40 classification at a common point count (start at 1,024). Use the same splits, comparable tuning and training budgets, and validation-selected checkpoints. Aim for three training seeds per finalist with fixed validation indices. Report mean and standard deviation for overall and mean per-class test accuracy. Keep test data out of configuration selection.
-- [ ] **Ablations.** Start with a validation sweep at `k = 16, 32, 64` for the spectral models and run the transformer with and without diffusion at matched width and depth. Compare eigenvalues-only with full eigenpairs and add a coefficient MLP if compute permits. Report the parameter increase from concatenation and, if feasible, include a parameter-matched raw/eigenpair MLP comparison. Compare PointNet on raw XYZ and low-pass XYZ at the same point count to isolate filtering from architecture.
-- [ ] **Shape cues.** Use per-class accuracy and confusion matrices to see which distinctions change. Pick a small, predeclared set of examples or class pairs with a documented hypothesis about coarse silhouette versus fine parts. Plot paired raw and reconstructed clouds and predictions. Perturb the same test objects with resampling or a point-row permutation, recompute the spectral inputs as appropriate, and measure accuracy drops. Sign flips and rotations within repeated eigenspaces are additional tests for eigenvector sensitivity. Use qualitative binary classification or a labeled roughness probe as an optional diagnostic, with controlled labels and object-level splits if trained separately.
-- [ ] **Efficiency.** On the same hardware and precision, record trainable parameters, model bytes, input/cache bytes, preprocessing time including eigendecomposition, training wall time and time per epoch, and inference latency with and without preprocessing. Include validation and I/O in total run time or state their exclusion. Plot test accuracy against parameters and training time, and show where preprocessing changes the ranking. Record batch size and optionally peak memory.
-- [ ] **External comparison.** Include an appropriate published ModelNet40 method and describe differences in preprocessing, pretraining, and test-time voting. Use a same-split local reference from the branch if practical. Prioritize the four models, diffusion ablation, and reproducible reporting over the branch's full experiment grid. If compute is tight, narrow the validation sweep first and report the exact number of completed seeds.
+- [ ] **ModelNet40 accuracy.** Share object IDs, point samples, split seed, and training precision. Start with augmentation off for all routes. Select configurations on validation and evaluate finalists on the official test set. Report overall and mean per-class accuracy, plus mean and standard deviation across training seeds where available. Label Utonia as pretrained and frozen, and record checkpoint provenance and any known data overlap.
+- [ ] **Mode sweep.** Sweep `k = 16, 32, 64` on validation for both MLP inputs, then compare finalists on test. Use separate DiffusionNet operator caches if sweeping its mode count, since it reads the count from its operator cache. Compare `dna`, `hks`, `invariant` and `all` as secondary diagnostics if time permits. The cached heat, HKS and energy summaries depend on the largest mode count used during cache preparation, so rebuild those summaries per budget for a true mode sweep on them.
+- [ ] **Shape cues.** Plot accuracy against `k` for both MLP inputs. Compare per-class changes and confusion matrices. Show paired raw and low-pass reconstructions for representative classes where the models differ, and use those examples to form hypotheses about coarse shape and fine details.
+- [ ] **Mesh versus connectivity.** On shared clean SHREC11 meshes, compare `--laplacian cotan` with `--laplacian graph` using the same vertices, faces, splits, `k` and MLP architecture. Start with `coeff` on both; `coeff-dna` also works on both. Disclose the different mass and normalization conventions. For a ModelNet40 point-cloud comparison, compare `points` with `points-graph` on identical XYZ samples. Those are two separate comparisons.
+- [ ] **Optional extensions.** Try the point transformer or learning a cotangent operator from point clouds after the core benchmark is complete.
 
-## Stretch goal · Mesh Laplacian comparison
+## Timing protocol
 
-- [ ] Compare the unweighted mesh graph Laplacian (`graph`, `L = D - A`) with the cotangent mesh Laplacian (`cotan`) on clean meshes such as the SHREC11 subset already set up on the experimental branch. Use the same vertices, faces, and split for both. Keep the raw XYZ MLP as a reference and use the same eigenpair MLP architecture for both Laplacian variants.
-- [ ] Keep the eigenpair input size fixed across objects. Compute both bases on the mesh vertices, then interpolate each of the first `k` positive mode functions at the same `N` surface samples using the same faces and barycentric weights. Feed those sampled mode values and their eigenvalues to the MLP. Use the same `k`, sample order, training budget and seeds. Record the mass and eigenvector normalization conventions, since the cotangent pipeline changes both weights and the mass matrix. Compare overall and mean per-class accuracy and preprocessing time. Report results as a comparison of the two operator pipelines.
-
-The experimental branch already has both mesh operator options in `prepare.py`, but the eigenpair MLP still needs an input adapter for sampled mode values. The existing DiffusionNet path builds a robust point-cloud Laplacian from sampled XYZ. A mesh cotangent comparison uses face connectivity, so it is a separate experiment from the main point-cloud-only benchmark.
+- [ ] **Training cost.** Record preprocessing, fit wall time, and total as separate columns. For PointNet, count only its required input preparation. For Utonia, include normals and frozen feature extraction plus head fitting. For DiffusionNet, include building its operators and eigendecomposition plus fitting. For the spectral MLP, include Laplacian construction, eigendecomposition, and feature assembly plus fitting. Report representative from-scratch totals and label any cache reuse. The shared preparation cache also computes extra features and reconstructions, so its whole wall time is a pipeline cost and can overstate what a particular model needs. Use the same input boundary and split scope for all rows. If preparation includes the held-out split, label that cost separately from training-split preparation.
+- [ ] **Inference latency.** Run `evaluate.py --latency --end-to-end` on selected runs. It times batch-one prediction from sampled XYZ in host memory, including required operators or feature extraction, device transfer, and prediction. Utonia's input also includes precomputed normals. The benchmark excludes sampling, normal generation, disk I/O, and weight loading. It records median and p95 across the same seeded sample of objects. Use one GPU with the other idle.
+- [ ] **Track timing components.** `metrics.json` records `fit_wall_seconds` (cache loading, setup, training, validation and checkpoint I/O through the selected checkpoint's validation) and `training_seconds` (summed training loops). Add the required preprocessing wall time for from-scratch totals. Read the shared preparation wall time in `manifest.json`, additional DiffusionNet operator time in `diffusion_ops/timing.json`, and frozen Utonia extraction time in `arrays/utonia_<preset>.json`. Use external wall-clock timing around preparation commands if reporting exact process totals including startup and all output writes.
 
 ## Report and submission checklist
 
@@ -72,21 +82,32 @@ PTv3 and Utonia come from the `point-transformer-v3` package (pure PyTorch, runs
 
 ## Pipeline
 
+Verify CUDA with `python -c "import torch; print(torch.cuda.get_device_name(0))"`. Smoke-test all routes on a separate cache prepared with `--limit-per-class 3 --points 1024 --k 32`, passing `--epochs 1` and distinct output paths to training. Use the same frozen Utonia preset for smoke and benchmark runs. DiffusionNet needs the checkout under `.deps/diffusion-net`, and Utonia downloads weights on first use. Inspect preparation failure counts before launching full runs.
+
+From the repository root with the Python environment activated, create the shared cache with the first command below. It samples and normalizes points from each OFF mesh, stores their normals, builds the point-cloud Laplacian, and caches eigenvalues, coefficients, reconstructions and auxiliary summaries. `manifest.json` records object IDs, labels, official splits, failures and preparation timings. Existing caches are reusable only when their point count, operator, mode budgets and sampling configuration match the experiment. Use a fresh output directory when changing preparation settings or recovering an interrupted build. A smoke cache is prepared with:
+
+```sh
+python prepare.py --root data/ModelNet40 --out data/mn40-smoke --points 1024 --k 32 --limit-per-class 3 --workers 4
+```
+
+Run Utonia extraction and DiffusionNet operator preparation on that smoke cache too, then use the training commands below with `--cache data/mn40-smoke --epochs 1` and new output names. After those runs pass, build the full cache once. Preparation and operator construction use CPU workers. Pin training or Utonia extraction to a GPU with `CUDA_VISIBLE_DEVICES=0` or `CUDA_VISIBLE_DEVICES=1`.
+
 ```sh
 # 1. Cache raw points, spectral coefficients, reconstructions and invariant features.
-python prepare.py --root <ModelNet40> --out data/mn40-points                       # robust point-cloud Laplacian
-python prepare.py --root data/shrec11 --out data/shrec11-cotan --laplacian cotan  # mesh cotangent Laplacian
+python prepare.py --root data/ModelNet40 --out data/mn40-points --k 16 32 64
 # 2. Extra inputs for two baselines.
-python utonia_features.py --cache data/mn40-points        # frozen Utonia, mean+max pooled
+python utonia_features.py --cache data/mn40-points --device cuda
 python diffusion_ops.py --cache data/mn40-points          # DiffusionNet operators
-# 3. Train (--model network, --input representation).
-python train.py --cache data/mn40-points --out runs/x --model mlp --input all --k 32 --test
-# 4. Robustness and latency on another cache's test split.
-python prepare.py --root <ModelNet40> --out data/mn40-test-rotate --splits test --perturb rotate
-python evaluate.py --run runs/x --cache data/mn40-test-rotate
-# 5. Whole grid (resumable) and the report tables and figures.
-python experiments.py --only E1 E2 E3 E4 E5 E6 E6eval E8
-python analyze.py          # results/summary.md and figures
+# 3. Train on the shared split. These commands leave the official test set unused.
+python train.py --cache data/mn40-points --out runs/pointnet-raw --model pointnet --input raw --no-augment --device cuda
+python train.py --cache data/mn40-points --out runs/utonia-linear --model linear --input utonia --device cuda
+python train.py --cache data/mn40-points --out runs/diffusionnet --model diffusionnet --input diffusion --device cuda
+python train.py --cache data/mn40-points --out runs/mlp-coeff32 --model mlp --input coeff --k 32 --device cuda
+python train.py --cache data/mn40-points --out runs/mlp-coeff-dna32 --model mlp --input coeff-dna --k 32 --device cuda
+# 4. Recheck a checkpoint on validation and smoke-test both timers.
+python evaluate.py --run runs/mlp-coeff-dna32 --cache data/mn40-points --split validation --latency --end-to-end --device cuda
+# 5. Once configurations are frozen, evaluate selected checkpoints on the official test split.
+python evaluate.py --run runs/pointnet-raw runs/utonia-linear runs/diffusionnet runs/mlp-coeff32 runs/mlp-coeff-dna32 --cache data/mn40-points --latency --end-to-end --device cuda
 ```
 
 **Laplacians.** ModelNet40 meshes are triangle soups: in a 60-mesh sample, the median mesh had 240 disconnected pieces (maximum 39,472) and 62 to 150k vertices. A mesh Laplacian then has one zero mode per piece. The main cache therefore builds the Sharp-Crane robust Laplacian on the 1,024 sampled surface points (`--laplacian points`). The raw, coefficient and reconstruction inputs then describe exactly the same points. `points-graph` keeps the same neighbors with unit weights (connectivity only, as in Karni-Gotsman). `graph`, `cotan` and `robust` build on the mesh vertices, for clean meshes such as SHREC11.
@@ -102,5 +123,7 @@ Use Point-MAE as a published ModelNet40 classification reference. Record pretrai
 For the final submission, put the code in one ZIP and add the command that regenerates each report table and figure to this README. The current run commands generate the underlying metrics and caches. Keep dataset archives and model weights out of the submission.
 
 ## Transfer the repository
+
+Still pending before the final submission are workstation validation of all four paths and their timers, measured experiment artifacts, exact figure/table regeneration commands for the final results, and confirmation of Utonia pretraining provenance. This README records the current plan and commands. Dataset files, caches, checkpoints, package versions and completed results must accompany the experiment record separately.
 
 From this directory, `git bundle create spectral-mesh.bundle --all` packages committed history for offline transfer. Copy that bundle to the workstation and run `git clone spectral-mesh.bundle spectral-mesh`. Download datasets and install dependencies on the workstation separately.

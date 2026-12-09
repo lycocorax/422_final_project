@@ -19,6 +19,12 @@ import cache
 import train
 
 
+def embed_objects(model, coords, normals, scale, grid_size):
+    colors = [np.zeros_like(c) for c in coords]
+    out = model.embed(coords, colors, normals, scale=scale, grid_size=grid_size)
+    return [torch.cat([f.mean(0), f.amax(0)]).cpu().numpy().astype(np.float32) for f in out]
+
+
 def main(args):
     import point_transformer_v3 as ptv3
 
@@ -34,10 +40,9 @@ def main(args):
         for row in batch:
             coords.append(np.array(arrays["raw"][row["index"]], dtype=np.float32))
             normals.append(np.array(arrays["normal"][row["index"]], dtype=np.float32))
-        colors = [np.zeros_like(c) for c in coords]
-        out = model.embed(coords, colors, normals, scale=args.scale, grid_size=args.grid_size)
+        out = embed_objects(model, coords, normals, args.scale, args.grid_size)
         for row, f in zip(batch, out, strict=True):
-            feats[row["index"]] = torch.cat([f.mean(0), f.amax(0)]).cpu().numpy().astype(np.float32)
+            feats[row["index"]] = f
         if (i // args.batch_size) % 20 == 0:
             print(f"{i + len(batch)}/{len(rows)}  {time.perf_counter() - start:.0f}s", flush=True)
     seconds = time.perf_counter() - start

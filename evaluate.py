@@ -13,11 +13,12 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
+import cache as storage
 import models
 import train
 
 
-def load_run(run, cache, device):
+def load_run(run, cache, device, split="test"):
     metrics = json.loads((run / "metrics.json").read_text(encoding="utf-8"))
     args = argparse.Namespace(**metrics["config"])
     args.cache, args.out = Path(cache), Path(run)
@@ -26,7 +27,10 @@ def load_run(run, cache, device):
         raise ValueError("cache classes differ from the run's classes")
     if args.input == "raw" or args.input == "recon":
         args.points = manifest["points"]  # evaluate every cached point (point-count robustness)
-    rows = [row for row in manifest["records"] if row["split"] == "test"]
+    if split == "validation":
+        _, rows, _ = train.get_splits(manifest["records"], metrics["classes"], args.split_seed)
+    else:
+        rows = [row for row in manifest["records"] if row["split"] == "test"]
     data = train.load_inputs(args.cache, rows, args)
     example = data.tensors[0] if isinstance(data, TensorDataset) else None
     model = models.build(args.model, len(metrics["classes"]), example).to(device)
@@ -53,14 +57,83 @@ def latency(model, data, device, batch_size, repeats=20):
     return float(np.median(times) / n)
 
 
+@torch.inference_mode()
+def end_to_end_latency(model, args, manifest, rows, device, count):
+    """Time batch-one predictions from sampled points already in host memory."""
+    arrays = storage.open_cache(args.cache)
+    rng = np.random.default_rng(42)
+    indices = rng.choice(len(rows), size=min(count, len(rows)), replace=False)
+    rows = [rows[i] for i in indices]
+    points = [np.array(arrays["raw"][row["index"]][:args.points], dtype=np.float32) for row in rows]
+    normals = [None] * len(rows)
+
+    if args.input == "raw":
+        def prepare_input(x, normal):
+            return torch.from_numpy(x).unsqueeze(0)
+    elif args.input == "utonia":
+        import point_transformer_v3 as ptv3
+        from utonia_features import embed_objects
+
+        metadata = json.loads((args.cache / "arrays" / f"utonia_{args.utonia}.json").read_text(encoding="utf-8"))
+        encoder = ptv3.load(metadata["preset"], device=device)
+        normals = [np.array(arrays["normal"][row["index"]], dtype=np.float32) for row in rows]
+
+        def prepare_input(x, normal):
+            feature, = embed_objects(encoder, [x], [normal], metadata["scale"], metadata["grid_size"])
+            return torch.from_numpy(feature).unsqueeze(0)
+    elif args.input == "diffusion":
+        from diffusion_ops import point_operators
+
+        metadata = json.loads((args.cache / "diffusion_ops" / "timing.json").read_text(encoding="utf-8"))
+
+        def prepare_input(x, normal):
+            ops = point_operators(x, metadata["k"])
+            ops["evecs"] = ops["evecs"].astype(np.float16)
+            return {name: value.unsqueeze(0) for name, value in train.diffusion_input({"x": x, **ops}).items()}
+    elif args.input in {"coeff", "coeff-dna"} and manifest["laplacian"] in {"points", "points-graph"}:
+        import spectral
+        from prepare import spectrum
+
+        def prepare_input(x, normal):
+            stiffness, mass = spectral.point_cloud_laplacian(x)
+            if manifest["laplacian"] == "points-graph":
+                stiffness, mass = spectral.unweighted_like(stiffness), np.ones(len(x))
+            else:
+                mass = mass / mass.sum()
+            coeff, _, _, _, eigenvalues, _, _ = spectrum(x, stiffness, mass, args.k, rng, False)
+            features = train.read_input({"coeff": coeff, "eigenvalues": eigenvalues}, args.input, args.k, len(x))
+            return torch.from_numpy(features.astype(np.float32)).unsqueeze(0)
+    else:
+        raise ValueError(f"end-to-end timing is unavailable for input {args.input!r} and this operator")
+
+    def predict(x, normal):
+        inputs = train.to_device(prepare_input(x, normal), device)
+        return model(inputs).argmax(dim=1).item()
+
+    for x, normal in zip(points[:3], normals[:3]):
+        predict(x, normal)
+    times = []
+    for x, normal in zip(points, normals):
+        train.synchronize(device)
+        start = time.perf_counter()
+        predict(x, normal)
+        train.synchronize(device)
+        times.append(time.perf_counter() - start)
+    return {
+        "samples": len(times), "batch_size": 1,
+        "input_boundary": "host XYZ and precomputed normals for Utonia" if args.input == "utonia" else "host XYZ",
+        "median_seconds": float(np.median(times)), "p95_seconds": float(np.percentile(times, 95)),
+    }
+
+
 def main(cli):
     device = train.pick_device(cli.device)
     for run in cli.run:
-        args, metrics, manifest, rows, data, model = load_run(run, cli.cache, device)
+        args, metrics, manifest, rows, data, model = load_run(run, cli.cache, device, cli.split)
         args.workers = 4
         loader = train.make_loader(data, args, device)
         result = {"cache": str(cli.cache), "perturb": manifest.get("perturb", "none"),
-                  "points": manifest["points"], "test": train.evaluate(model, loader, device, len(metrics["classes"]))}
+                  "points": manifest["points"], cli.split: train.evaluate(model, loader, device, len(metrics["classes"]))}
         if cli.latency:
             prep = {key: float(np.median([r[key] for r in manifest["records"]]))
                     for key in ("load_seconds", "sample_seconds", "spectral_seconds")}
@@ -69,9 +142,11 @@ def main(cli):
                 "forward_seconds_batch32": latency(model, data, device, 32),
                 "median_preprocess_seconds": prep,
             }
-        name = cli.name or Path(cli.cache).name
+        if cli.end_to_end:
+            result["end_to_end_latency"] = end_to_end_latency(model, args, manifest, rows, device, cli.inference_samples)
+        name = cli.name or Path(cli.cache).name + ("-validation" if cli.split == "validation" else "")
         (run / f"eval-{name}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-        print(f"{run.name:40s} {name:24s} accuracy {result['test']['accuracy']:.4f}", flush=True)
+        print(f"{run.name:40s} {name:24s} accuracy {result[cli.split]['accuracy']:.4f}", flush=True)
 
 
 if __name__ == "__main__":
@@ -80,5 +155,11 @@ if __name__ == "__main__":
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--name", help="result name (default: the cache directory name)")
     parser.add_argument("--latency", action="store_true")
+    parser.add_argument("--split", choices=["test", "validation"], default="test")
+    parser.add_argument("--end-to-end", action="store_true", help="time batch-one prediction including online preprocessing")
+    parser.add_argument("--inference-samples", type=int, default=100)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
-    main(parser.parse_args())
+    cli = parser.parse_args()
+    if cli.inference_samples < 1:
+        parser.error("--inference-samples must be positive")
+    main(cli)

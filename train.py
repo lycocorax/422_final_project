@@ -3,7 +3,7 @@
 --model picks the network and --input the representation (PLAN.md, sections 6-7):
 
   point models  pointnet, pointnet2, dgcnn, transformer, ptv3   inputs: raw, recon
-  vector models mlp, linear                                     inputs: coeff, dna, heat, hks,
+  vector models mlp, linear                                     inputs: coeff, coeff-dna, dna, heat, hks,
                                                                 energy, invariant, all, utonia
   tokens        spectral token transformer                      input: tokens
   diffusionnet  DiffusionNet on the sampled points              input: diffusion
@@ -28,7 +28,7 @@ VECTOR_FEATURES = {
     "dna": ["shape_dna"], "heat": ["heat_trace"], "hks": ["hks"], "energy": ["band_energy"],
     "invariant": ["shape_dna", "heat_trace", "hks", "band_energy"],
 }
-VECTOR_INPUTS = {"coeff", "all", "utonia", *VECTOR_FEATURES}
+VECTOR_INPUTS = {"coeff", "coeff-dna", "all", "utonia", *VECTOR_FEATURES}
 COMPATIBLE = {
     **{name: POINT_INPUTS for name in models.POINT_MODELS},
     "mlp": VECTOR_INPUTS, "linear": VECTOR_INPUTS, "tokens": {"tokens"}, "diffusionnet": {"diffusion"},
@@ -61,6 +61,11 @@ def read_input(sample, name, k, points):
         return sample[f"recon_{k}"][:points]
     if name == "coeff":
         return sample["coeff"][:k]
+    if name == "coeff-dna":
+        eigenvalues = sample["eigenvalues"][:k]
+        log_eigenvalues = np.zeros_like(eigenvalues)
+        np.log(np.maximum(eigenvalues, 1e-12), out=log_eigenvalues, where=eigenvalues > 0)
+        return np.concatenate([sample["coeff"][:k].ravel(), log_eigenvalues])
     if name == "all":
         return np.concatenate([sample["coeff"][:k].ravel(), read_input(sample, "invariant", k, points)])
     if name == "tokens":
@@ -89,15 +94,20 @@ class DiffusionDataset(Dataset):
             self.arrays = cache.Arrays(self.ops_dir)
         a, row = self.arrays, self.records[i]
         j = row["index"]
-        n = a["mass"].shape[1]
-        out = {name: torch.from_numpy(np.array(a[name][j], dtype=np.float32)) for name in ("x", "mass", "evals", "evecs")}
-        idx = torch.from_numpy(np.array(a["grad_index"][j], dtype=np.int64))
-        for name in ("gradX", "gradY"):
-            g = torch.zeros(n * n)
-            # Padding entries point at (0, 0) with value 0, so index_put_ with accumulate is harmless.
-            g.index_put_((idx[0] * n + idx[1],), torch.from_numpy(np.array(a[name][j], dtype=np.float32)), accumulate=True)
-            out[name] = g.view(n, n)
-        return out, row["label"]
+        return diffusion_input(cache.ObjectView(a, j)), row["label"]
+
+
+def diffusion_input(sample):
+    out = {name: torch.from_numpy(np.array(sample[name], dtype=np.float32))
+           for name in ("x", "mass", "evals", "evecs")}
+    n = len(out["mass"])
+    idx = torch.from_numpy(np.array(sample["grad_index"], dtype=np.int64))
+    for name in ("gradX", "gradY"):
+        g = torch.zeros(n * n)
+        # Padded entries have zero weight, so accumulated writes are harmless.
+        g.index_put_((idx[0] * n + idx[1],), torch.from_numpy(np.array(sample[name], dtype=np.float32)), accumulate=True)
+        out[name] = g.view(n, n)
+    return out
 
 
 def load_inputs(cache_dir, records, args):
@@ -209,6 +219,7 @@ def check_args(args, manifest):
 
 
 def train(args):
+    fit_start = time.perf_counter()
     if min(args.epochs, args.batch_size) < 1 or not 0 < args.train_fraction <= 1:
         raise ValueError("epochs and batch size must be positive; train fraction in (0, 1]")
     manifest = json.loads((args.cache / "manifest.json").read_text(encoding="utf-8"))
@@ -293,6 +304,8 @@ def train(args):
         "history": history,
         "validation": evaluate(model, val_loader, device, nclasses),
     }
+    synchronize(device)
+    result["fit_wall_seconds"] = time.perf_counter() - fit_start
     if args.test:
         test_loader = make_loader(load_inputs(args.cache, test_rows, args), args, device)
         result["test"] = evaluate(model, test_loader, device, nclasses)
