@@ -216,6 +216,25 @@ def check_args(args, manifest):
         args.points = manifest["points"]
     if not 1 <= args.points <= manifest["points"]:
         raise ValueError(f"choose a point count between 1 and {manifest['points']}")
+    if args.input == "utonia":
+        features = args.cache / "arrays" / f"utonia_{args.utonia}.npy"
+        if not features.is_file():
+            raise FileNotFoundError(
+                f"Missing frozen features at {features}. Run utonia_features.py on this cache "
+                "with the matching --preset and --scale before training."
+            )
+    if args.input == "diffusion":
+        operator_dir = args.cache / "diffusion_ops"
+        required = ("x", "mass", "evals", "evecs", "grad_index", "gradX", "gradY")
+        missing = [name for name in required if not (operator_dir / f"{name}.npy").is_file()]
+        timing = operator_dir / "timing.json"
+        if missing or not timing.is_file():
+            raise FileNotFoundError(
+                f"Incomplete DiffusionNet operators at {operator_dir}. "
+                f"Run diffusion_ops.py --cache {args.cache} before training."
+            )
+        if json.loads(timing.read_text(encoding="utf-8"))["failures"]:
+            raise ValueError(f"DiffusionNet operator preparation has failures. Inspect {timing} and rebuild.")
 
 
 def train(args):
@@ -233,10 +252,13 @@ def train(args):
         torch.set_num_threads(args.cpu_threads)
     train_rows, val_rows, test_rows = get_splits(manifest["records"], classes, args.split_seed, args.train_fraction)
     args.out.mkdir(parents=True, exist_ok=False)
+    print(f"Loading {args.input} inputs for {len(train_rows)} training and {len(val_rows)} validation objects "
+          f"on {device}...", flush=True)
     load_start = time.perf_counter()
     train_set = load_inputs(args.cache, train_rows, args)
     val_set = load_inputs(args.cache, val_rows, args)
     load_seconds = time.perf_counter() - load_start
+    print(f"Inputs loaded in {load_seconds:.1f}s. Building {args.model} and preparing batches...", flush=True)
     train_loader = make_loader(train_set, args, device, shuffle=True)
     val_loader = make_loader(val_set, args, device)
     nclasses = len(classes)
@@ -259,11 +281,13 @@ def train(args):
     history, best_accuracy, best_epoch = [], -1.0, 0
     checkpoint = args.out / "best.pt"
     for epoch in range(1, args.epochs + 1):
+        print(f"Training epoch {epoch}/{args.epochs} ({len(train_loader)} batches)...", flush=True)
         model.train()
         loss_sum = torch.zeros((), device=device)
         synchronize(device)
         start = time.perf_counter()
-        for inputs, labels in train_loader:
+        last_progress = start
+        for batch_index, (inputs, labels) in enumerate(train_loader, start=1):
             inputs, labels = to_device(inputs, device), labels.to(device)
             if augment_points:
                 inputs = augment(inputs, aug_generator)
@@ -274,8 +298,14 @@ def train(args):
             optimizer.step()
             schedule.step()
             loss_sum += loss.detach() * len(labels)
+            now = time.perf_counter()
+            if now - last_progress >= 10:
+                print(f"  epoch {epoch}/{args.epochs}  batch {batch_index}/{len(train_loader)}  "
+                      f"elapsed {now - start:.1f}s", flush=True)
+                last_progress = now
         synchronize(device)
         seconds = time.perf_counter() - start
+        print(f"Validating epoch {epoch}/{args.epochs}...", flush=True)
         val = evaluate(model, val_loader, device, nclasses)
         accuracy = val["mean_class_accuracy"]
         history.append({
@@ -288,6 +318,7 @@ def train(args):
             torch.save(model.state_dict(), checkpoint)
         print(f"epoch {epoch:03d}  loss {history[-1]['train_loss']:.3f}  val macro accuracy {accuracy:.3f}  "
               f"train {seconds:.1f}s", flush=True)
+    print(f"Evaluating selected checkpoint from epoch {best_epoch}...", flush=True)
     model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
     result = {
         "config": vars(args) | {"cache": str(args.cache), "out": str(args.out)},
@@ -307,11 +338,13 @@ def train(args):
     synchronize(device)
     result["fit_wall_seconds"] = time.perf_counter() - fit_start
     if args.test:
+        print("Loading and evaluating the test split...", flush=True)
         test_loader = make_loader(load_inputs(args.cache, test_rows, args), args, device)
         result["test"] = evaluate(model, test_loader, device, nclasses)
         print(f"test accuracy {result['test']['accuracy']:.4f}  "
               f"mean class accuracy {result['test']['mean_class_accuracy']:.4f}")
     (args.out / "metrics.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print(f"Saved checkpoint and metrics to {args.out}. Fit wall time {result['fit_wall_seconds']:.1f}s.", flush=True)
 
 
 def parser():
