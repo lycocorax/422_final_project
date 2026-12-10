@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SHREC · Shape classification explorer</title>
+<style>
+:root { color-scheme: light; --ink:#192e3b; --muted:#65777f; --line:#dce3e4; --paper:#f4f6f3; --orange:#bd4c27; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--paper); color:var(--ink); font:14px/1.5 system-ui,sans-serif; }
+header,main { max-width:1560px; margin:auto; padding:24px 32px; }
+header { padding-bottom:12px; }
+h1 { font-size:30px; font-weight:600; letter-spacing:-1px; margin:0 0 4px; }
+h2 { font-size:18px; margin:0; font-weight:600; }
+p { margin:6px 0; }
+button,select,input { font:inherit; }
+button,select { background:white; border:1px solid #bdcbce; border-radius:6px; padding:8px 10px; color:var(--ink); }
+button { cursor:pointer; }
+button:hover { background:#edf2ef; }
+button:focus-visible,select:focus-visible,canvas:focus-visible { outline:3px solid #e68a50; }
+select { width:100%; min-width:0; text-overflow:ellipsis; }
+label { font-size:12px; font-weight:600; display:block; }
+.muted { color:var(--muted); font-size:12px; }
+.controls { display:grid; grid-template-columns:1fr 1fr; gap:18px; background:white; padding:18px; border:1px solid var(--line); border-radius:10px; }
+.stats { display:flex; gap:30px; flex-wrap:wrap; padding:16px 0; }
+.stat strong { font-size:23px; display:block; font-weight:600; font-variant-numeric:tabular-nums; }
+.stat span { color:var(--muted); font-size:12px; }
+.workspace { display:grid; grid-template-columns:1fr 1fr; gap:18px; align-items:start; }
+.panel { background:white; border:1px solid var(--line); border-radius:10px; padding:18px; min-width:0; }
+.panel-head { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:10px; }
+.buttons { display:flex; flex-wrap:wrap; gap:6px; }
+.buttons button { font-size:12px; padding:5px 9px; }
+.buttons button[aria-pressed=true] { background:var(--ink); color:white; }
+.matrix-wrap { width:100%; overflow:auto; }
+#matrix { width:100%; min-width:480px; display:block; }
+#graph { width:100%; height:500px; display:block; background:#fafbf9; border-radius:7px; touch-action:none; }
+.graph-controls { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin:8px 0; }
+.graph-controls label { display:flex; gap:7px; align-items:center; }
+#edge-info,#matrix-info { min-height:40px; padding-top:8px; }
+.legend { display:flex; gap:8px; align-items:center; font-size:12px; color:var(--muted); }
+.scale { width:150px; height:9px; border-radius:2px; background:linear-gradient(90deg,#f7faf9,#226a85); }
+.gallery-section { margin-top:18px; }
+#gallery { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-top:14px; }
+.shape { border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+.shape canvas { display:block; width:100%; height:200px; background:#f6f8f6; touch-action:none; cursor:grab; }
+.shape-text { padding:10px 12px; overflow-wrap:anywhere; }
+.shape-text strong { display:block; }
+.shape-text p { font-size:12px; margin:3px 0; }
+.error { color:#b34328; }
+.correct { color:#286d5e; }
+.pager { display:flex; gap:8px; align-items:center; }
+#empty { padding:30px; text-align:center; color:var(--muted); }
+.note { border-left:3px solid #beccbf; padding-left:12px; margin-top:14px; color:var(--muted); font-size:12px; }
+@media(max-width:1000px) { .workspace { grid-template-columns:1fr; } #gallery { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media(max-width:600px) { header,main { padding:16px; } .controls { grid-template-columns:1fr; } #gallery { grid-template-columns:1fr; } h1 { font-size:25px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Shape classification explorer</h1>
+  <p id="context" class="muted"></p>
+</header>
+<main>
+  <div class="controls">
+    <label>Selected run A<select id="run-a"></select></label>
+    <label>Comparison run B<select id="run-b"></select></label>
+  </div>
+  <div class="stats" id="stats"></div>
+  <div class="workspace">
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Confusion matrix</h2>
+        <div class="buttons">
+          <button id="normal-mode" aria-pressed="true">Run A</button>
+          <button id="difference-mode" aria-pressed="false">A − B</button>
+          <button id="save-matrix">Save PNG</button>
+        </div>
+      </div>
+      <p class="muted" id="matrix-explanation">Rows are true classes. Columns are predicted classes. Click a cell to inspect its shapes.</p>
+      <div class="matrix-wrap"><canvas id="matrix" tabindex="0" aria-label="Row-normalized confusion matrix. Choose a class in the gallery for keyboard navigation."></canvas></div>
+      <div class="legend"><span id="scale-low">0%</span><span class="scale" id="scale"></span><span id="scale-high">100%</span></div>
+      <p id="matrix-info" role="status"></p>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Confusion graph</h2><div class="buttons"><button id="motion" aria-pressed="true">Pause layout</button><button id="reset">Reset layout</button><button id="save-graph">Save PNG</button></div></div>
+      <div class="graph-controls">
+        <label>Minimum error <input id="threshold" type="range" min="0" max="100" value="5"><span id="threshold-value">5%</span></label>
+        <label>Max edges <select id="edge-limit"><option>30</option><option selected>60</option><option>120</option><option>300</option></select></label>
+      </div>
+      <canvas id="graph" tabindex="0" aria-label="Directed confusion graph. Drag nodes to move them. Click nodes or edges to inspect shapes."></canvas>
+      <p id="edge-info" role="status"></p>
+      <p class="muted">Arrows point from true class to predicted class. Edge width shows error rate. Node color shows class accuracy. Drag nodes; click nodes or edges.</p>
+    </section>
+  </div>
+  <section class="panel gallery-section">
+    <div class="panel-head">
+      <div><h2 id="gallery-title">Point-cloud gallery</h2><p id="gallery-subtitle" class="muted"></p></div>
+      <div class="pager"><button id="previous">Previous</button><span id="page"></span><button id="next">Next</button></div>
+    </div>
+    <div class="graph-controls"><label>True class <select id="category"></select></label><label>Match selected cell in <select id="gallery-match"><option value="a">Run A</option><option value="b">Run B</option><option value="either">Either run</option></select></label><button id="clear-filter">All predictions for class</button></div>
+    <div id="gallery"></div>
+    <div id="empty" hidden>No matching objects in this split.</div>
+    <p class="muted">Drag a point cloud to rotate it. Scroll over it to zoom. Display points are subsampled; predictions use the original cached input.</p>
+  </section>
+  <p class="note" id="notes"></p>
+</main>
+<script>
+"use strict";
+const DATA = /*__SHREC_DATA__*/null;
+if (!DATA) {
+  document.body.textContent = "Generate this viewer with visualize_shrec.py and a completed SHREC run directory.";
+  throw new Error("Viewer data not exported");
+}
+const $ = id => document.getElementById(id);
+const classes = DATA.classes;
+const count = classes.length;
+let runA = 0, runB = Math.min(1, DATA.runs.length - 1), difference = false;
+let selectedClass = 0, selectedPrediction = null, galleryPage = 0;
+let normalizedA, normalizedB, graphEdges = [], matrixGeometry;
+let moving = true, draggedNode = null, dragStart = null, dragMoved = false;
+const graph = $("graph");
+let nodes = [], graphWidth = 600, graphHeight = 500;
+const percent = value => (value * 100).toFixed(1) + "%";
+const text = (parent, tag, value, className) => {
+  const element = document.createElement(tag);
+  element.textContent = value;
+  if (className) element.className = className;
+  parent.append(element);
+  return element;
+};
+function normalize(matrix) {
+  return matrix.map(row => {
+    const total = row.reduce((a, b) => a + b, 0);
+    return row.map(value => total ? value / total : 0);
+  });
+}
+function option(select, value, label) {
+  const item = document.createElement("option");
+  item.value = value;
+  item.textContent = label;
+  select.append(item);
+}
+DATA.runs.forEach((run, i) => {
+  option($("run-a"), i, run.name);
+  option($("run-b"), i, run.name);
+});
+classes.forEach((name, i) => option($("category"), i, name));
+$("run-b").value = runB;
+$("context").textContent = DATA.cache + " · " + DATA.split + " split · " + DATA.objects.length +
+  " objects · " + count + " classes · " + DATA.runs.length + " completed runs";
+$("notes").textContent = "Confusion patterns support hypotheses about shape cues. Inspect individual examples and controlled perturbations before attributing errors to a geometric feature. " +
+  (DATA.split === "validation" ? "Validation is used for model selection. With one object per class, a single error changes that class's accuracy by 100 percentage points." :
+  "These are held-out test results. Freeze configurations before using this split.") +
+  " Missing-support rows are shown in gray. Graph edges omit correct predictions.";
+function canvasContext(canvas, width, height) {
+  const scale = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * scale);
+  canvas.height = Math.round(height * scale);
+  const context = canvas.getContext("2d");
+  context.scale(scale, scale);
+  return context;
+}
+function blend(from, to, amount) {
+  const t = Math.max(0, Math.min(1, amount));
+  return "rgb(" + from.map((value, i) => Math.round(value + (to[i] - value) * t)).join(",") + ")";
+}
+function drawMatrix() {
+  const width = 790, left = 115, top = 118, cell = (width - left - 15) / count;
+  const height = top + cell * count + 34;
+  $("matrix").style.aspectRatio = width + "/" + height;
+  const ctx = canvasContext($("matrix"), width, height);
+  const values = normalizedA.map((row, i) => row.map((value, j) => difference ? value - normalizedB[i][j] : value));
+  const maxDelta = Math.max(0.01, ...values.flat().map(Math.abs));
+  ctx.fillStyle = "white"; ctx.fillRect(0, 0, width, height);
+  ctx.font = "11px system-ui";
+  classes.forEach((name, i) => {
+    ctx.fillStyle = "#334e5b"; ctx.textAlign = "right";
+    ctx.fillText(name, left - 8, top + (i + 0.65) * cell);
+    ctx.save(); ctx.translate(left + (i + 0.65) * cell, top - 8);
+    ctx.rotate(-Math.PI / 3); ctx.textAlign = "left"; ctx.fillText(name, 0, 0); ctx.restore();
+  });
+  values.forEach((row, i) => row.forEach((value, j) => {
+    const support = DATA.runs[runA].matrix[i].reduce((a, b) => a + b, 0);
+    ctx.fillStyle = !support ? "#ddd" : difference ?
+      blend([249,249,245], value >= 0 ? [183,64,39] : [31,108,143], Math.abs(value) / maxDelta) :
+      blend([247,250,249], [34,106,133], value);
+    ctx.fillRect(left + j * cell, top + i * cell, cell - 0.5, cell - 0.5);
+    if (i === selectedClass && (selectedPrediction === null || selectedPrediction === j)) {
+      ctx.strokeStyle = "#e68740"; ctx.lineWidth = 1.6;
+      ctx.strokeRect(left + j * cell, top + i * cell, cell - 0.5, cell - 0.5);
+    }
+  }));
+  ctx.fillStyle = "#65777f"; ctx.textAlign = "center";
+  ctx.fillText("Predicted class", left + count * cell / 2, height - 8);
+  matrixGeometry = {width, height, left, top, cell};
+  $("scale").style.background = difference ? "linear-gradient(90deg,#1f6c8f,#f9f9f5,#b74027)" : "";
+  $("scale-low").textContent = difference ? "−" + percent(maxDelta) : "0%";
+  $("scale-high").textContent = difference ? "+" + percent(maxDelta) : "100%";
+  $("matrix-explanation").textContent = difference ?
+    "A − B in percentage points. Red means a higher rate in A. On the diagonal that means more correct predictions; off the diagonal it means more errors." :
+    "Rows are true classes. Columns are predicted classes. Click a cell to inspect its shapes.";
+}
+function matrixCell(event) {
+  const rect = $("matrix").getBoundingClientRect(), g = matrixGeometry;
+  const x = (event.clientX - rect.left) * g.width / rect.width;
+  const y = (event.clientY - rect.top) * g.height / rect.height;
+  const row = Math.floor((y - g.top) / g.cell), col = Math.floor((x - g.left) / g.cell);
+  return row >= 0 && row < count && col >= 0 && col < count ? [row, col] : null;
+}
+function describeCell(row, col) {
+  const matrix = DATA.runs[runA].matrix;
+  const support = matrix[row].reduce((a, b) => a + b, 0);
+  let value = classes[row] + " → " + classes[col] + " · A " + percent(normalizedA[row][col]) +
+    " (" + matrix[row][col] + "/" + support + ")";
+  if (difference) value += " · B " + percent(normalizedB[row][col]) +
+    " · difference " + ((normalizedA[row][col] - normalizedB[row][col]) * 100).toFixed(1) + " pp";
+  return value;
+}
+$("matrix").onpointermove = event => {
+  const cell = matrixCell(event);
+  if (cell) $("matrix-info").textContent = describeCell(...cell);
+};
+$("matrix").onclick = event => {
+  const cell = matrixCell(event);
+  if (cell) {
+    $("gallery-match").value = difference ? "either" : "a";
+    selectClass(cell[0], cell[1]);
+  }
+};
+function resetNodes() {
+  nodes = classes.map((name, i) => {
+    const angle = 2 * Math.PI * i / count;
+    return {x:graphWidth / 2 + Math.cos(angle) * graphWidth * 0.34,
+      y:graphHeight / 2 + Math.sin(angle) * graphHeight * 0.34, vx:0, vy:0, fixed:false};
+  });
+}
+function updateEdges() {
+  const minimum = Number($("threshold").value) / 100;
+  graphEdges = [];
+  normalizedA.forEach((row, source) => row.forEach((weight, target) => {
+    if (source !== target && weight > 0 && weight >= minimum) graphEdges.push({source, target, weight});
+  }));
+  graphEdges.sort((a,b) => b.weight - a.weight || a.source - b.source || a.target - b.target);
+  const available = graphEdges.length;
+  graphEdges = graphEdges.slice(0, Number($("edge-limit").value));
+  $("edge-info").textContent = graphEdges.length + " of " + available + " qualifying edges shown. Graph uses run A.";
+}
+function drawGraph() {
+  const ctx = graph.getContext("2d"), scale = window.devicePixelRatio || 1;
+  ctx.setTransform(scale,0,0,scale,0,0); ctx.clearRect(0,0,graphWidth,graphHeight);
+  graphEdges.forEach(edge => {
+    const a = nodes[edge.source], b = nodes[edge.target];
+    const angle = Math.atan2(b.y - a.y, b.x - a.x);
+    // Offset reverse directions so reciprocal arrows remain visible.
+    const offsetX = -Math.sin(angle) * 3, offsetY = Math.cos(angle) * 3;
+    const sx = a.x + Math.cos(angle) * 12 + offsetX, sy = a.y + Math.sin(angle) * 12 + offsetY;
+    const tx = b.x - Math.cos(angle) * 15 + offsetX, ty = b.y - Math.sin(angle) * 15 + offsetY;
+    edge.segment = [sx,sy,tx,ty];
+    ctx.strokeStyle = edge.source === selectedClass ? "#bd4c27" : "rgba(65,96,108,.28)";
+    ctx.lineWidth = 0.7 + 5 * edge.weight;
+    ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(tx,ty); ctx.stroke();
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.beginPath(); ctx.moveTo(tx,ty);
+    ctx.lineTo(tx - 7 * Math.cos(angle - .45),ty - 7 * Math.sin(angle - .45));
+    ctx.lineTo(tx - 7 * Math.cos(angle + .45),ty - 7 * Math.sin(angle + .45)); ctx.fill();
+  });
+  nodes.forEach((node, i) => {
+    const selected = i === selectedClass;
+    ctx.fillStyle = blend([218,131,87], [45,123,117], normalizedA[i][i]);
+    ctx.strokeStyle = selected ? "#172f3c" : "white"; ctx.lineWidth = selected ? 3 : 1.5;
+    ctx.beginPath(); ctx.arc(node.x,node.y,selected ? 12 : 9,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.font = (selected ? "600 " : "") + "11px system-ui"; ctx.textAlign = "center";
+    ctx.lineWidth = 3; ctx.strokeStyle = "#fafbf9"; ctx.strokeText(classes[i],node.x,node.y + 24);
+    ctx.fillStyle = "#263f4b"; ctx.fillText(classes[i],node.x,node.y + 24);
+  });
+}
+function animate() {
+  if (moving && nodes.length) {
+    nodes.forEach((node, i) => {
+      if (node.fixed || i === draggedNode) return;
+      let fx = (graphWidth / 2 - node.x) * .001, fy = (graphHeight / 2 - node.y) * .001;
+      nodes.forEach((other, j) => {
+        if (i === j) return;
+        const dx = node.x - other.x, dy = node.y - other.y, d2 = Math.max(80,dx*dx+dy*dy);
+        fx += dx * 70 / d2; fy += dy * 70 / d2;
+      });
+      graphEdges.forEach(edge => {
+        if (edge.source !== i && edge.target !== i) return;
+        const other = nodes[edge.source === i ? edge.target : edge.source];
+        fx += (other.x-node.x) * .0015; fy += (other.y-node.y) * .0015;
+      });
+      node.vx = (node.vx + fx) * .75; node.vy = (node.vy + fy) * .75;
+      node.x = Math.max(35,Math.min(graphWidth-35,node.x+node.vx));
+      node.y = Math.max(20,Math.min(graphHeight-35,node.y+node.vy));
+    });
+  }
+  drawGraph(); requestAnimationFrame(animate);
+}
+function graphPoint(event) {
+  const rect = graph.getBoundingClientRect();
+  return [event.clientX-rect.left,event.clientY-rect.top];
+}
+graph.onpointerdown = event => {
+  const [x,y] = graphPoint(event);
+  draggedNode = nodes.findIndex(node => Math.hypot(node.x-x,node.y-y) < 18);
+  if (draggedNode < 0) draggedNode = null;
+  dragStart = [x,y]; dragMoved = false; graph.setPointerCapture(event.pointerId);
+};
+graph.onpointermove = event => {
+  const [x,y] = graphPoint(event);
+  if (dragStart && Math.hypot(x-dragStart[0],y-dragStart[1]) > 4) dragMoved = true;
+  if (draggedNode !== null && dragMoved) {
+    Object.assign(nodes[draggedNode],{x,y,fixed:true,vx:0,vy:0});
+  }
+};
+graph.onpointerup = event => {
+  if (!dragMoved) {
+    if (draggedNode !== null) selectClass(draggedNode,null);
+    else {
+      const [x,y] = graphPoint(event);
+      const hit = graphEdges.find(edge => {
+        const [sx,sy,tx,ty] = edge.segment;
+        const t = Math.max(0,Math.min(1,((x-sx)*(tx-sx)+(y-sy)*(ty-sy))/Math.max(1,(tx-sx)**2+(ty-sy)**2)));
+        return Math.hypot(x-sx-t*(tx-sx),y-sy-t*(ty-sy)) < 7;
+      });
+      if (hit) {
+        $("gallery-match").value = "a";
+        selectClass(hit.source,hit.target);
+      }
+    }
+  }
+  draggedNode = null; dragStart = null;
+};
+graph.onpointercancel = () => { draggedNode = null; dragStart = null; };
+function pointCloud(canvas, points) {
+  let yaw = .6, pitch = -.25, zoom = 1, previous = null;
+  const width = Math.max(200,canvas.clientWidth), height = 200;
+  const ctx = canvasContext(canvas,width,height);
+  function draw() {
+    ctx.clearRect(0,0,width,height);
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const projected = points.map(([x,y,z]) => {
+      const px = cy*x+sy*z, pz = -sy*x+cy*z;
+      return [px,cp*y-sp*pz,sp*y+cp*pz];
+    }).sort((a,b) => a[2]-b[2]);
+    projected.forEach(([x,y,z]) => {
+      ctx.fillStyle = blend([169,197,201],[24,82,103],(z+1)/2);
+      ctx.beginPath(); ctx.arc(width/2+x*78*zoom,height/2-y*78*zoom,1.8,0,Math.PI*2); ctx.fill();
+    });
+  }
+  canvas.onpointerdown = event => { previous=[event.clientX,event.clientY]; canvas.setPointerCapture(event.pointerId); };
+  canvas.onpointermove = event => {
+    if (!previous) return;
+    yaw += (event.clientX-previous[0])*.012; pitch += (event.clientY-previous[1])*.012;
+    previous=[event.clientX,event.clientY]; draw();
+  };
+  canvas.onpointerup = canvas.onpointercancel = () => { previous=null; };
+  canvas.onwheel = event => { event.preventDefault(); zoom=Math.max(.4,Math.min(3,zoom*Math.exp(-event.deltaY*.001))); draw(); };
+  draw();
+}
+function drawGallery() {
+  const a = DATA.runs[runA], b = DATA.runs[runB];
+  const match = $("gallery-match").value;
+  const inspected = match === "a" ? [a] : match === "b" ? [b] : [a,b];
+  const canFilter = inspected.some(run => run.predictions);
+  const matches = DATA.objects.map((object,i) => ({object,i})).filter(({object,i}) =>
+    object.label === selectedClass && (selectedPrediction === null || !canFilter ||
+      inspected.some(run => run.predictions && run.predictions[i] === selectedPrediction)));
+  const pages = Math.max(1,Math.ceil(matches.length/8));
+  galleryPage = Math.max(0,Math.min(pages-1,galleryPage));
+  $("gallery").replaceChildren();
+  $("category").value = selectedClass;
+  $("gallery-title").textContent = classes[selectedClass] + (selectedPrediction === null ? "" : " → " + classes[selectedPrediction]);
+  $("gallery-subtitle").textContent = canFilter ?
+    matches.length + " matching objects · " + (match === "either" ? "either run" : "run " + match.toUpperCase()) :
+    "Class examples only. Export with --predict to identify the actual misclassified objects.";
+  $("empty").hidden = matches.length > 0;
+  $("page").textContent = (galleryPage+1) + " / " + pages;
+  $("previous").disabled = galleryPage === 0; $("next").disabled = galleryPage >= pages-1;
+  matches.slice(galleryPage*8,galleryPage*8+8).forEach(({object,i}) => {
+    const card = document.createElement("article"); card.className="shape";
+    const canvas = document.createElement("canvas"); canvas.setAttribute("aria-label",object.id + ", drag to rotate"); card.append(canvas);
+    const body = document.createElement("div"); body.className="shape-text"; card.append(body);
+    text(body,"strong",object.id);
+    [a,b].forEach((run,j) => {
+      if (!run.predictions || (j === 1 && runA === runB)) return;
+      const predicted = run.predictions[i];
+      text(body,"p",(j===0 ? "A" : "B") + " predicts " + classes[predicted],
+        predicted === object.label ? "correct" : "error");
+    });
+    $("gallery").append(card); pointCloud(canvas,object.points);
+  });
+}
+function selectClass(row, prediction) {
+  selectedClass=row; selectedPrediction=prediction; galleryPage=0;
+  drawMatrix(); drawGallery();
+  $("matrix-info").textContent = prediction === null ?
+    classes[row] + " · class accuracy " + percent(normalizedA[row][row]) : describeCell(row,prediction);
+}
+function update() {
+  const a = DATA.runs[runA], b = DATA.runs[runB];
+  normalizedA=normalize(a.matrix); normalizedB=normalize(b.matrix);
+  $("stats").replaceChildren();
+  const macro = matrix => matrix.reduce((sum,row,i) => sum+row[i],0)/count;
+  [["A overall accuracy",percent(a.accuracy)],["A mean class accuracy",percent(macro(normalizedA))],
+    ["B overall accuracy",percent(b.accuracy)],["A − B overall",((a.accuracy-b.accuracy)*100).toFixed(1)+" pp"],
+    ["A trainable parameters",a.parameters === null ? "—" : a.parameters.toLocaleString()]].forEach(([label,value]) => {
+      const box=text($("stats"),"div","", "stat"); text(box,"strong",value); text(box,"span",label);
+    });
+  $("normal-mode").setAttribute("aria-pressed",!difference);
+  $("difference-mode").setAttribute("aria-pressed",difference);
+  updateEdges(); selectClass(selectedClass,selectedPrediction);
+}
+function resizeGraph() {
+  const oldWidth=graphWidth;
+  graphWidth=graph.clientWidth; graphHeight=500;
+  canvasContext(graph,graphWidth,graphHeight);
+  if (!nodes.length) resetNodes();
+  else nodes.forEach(node => { node.x *= graphWidth/oldWidth; });
+}
+$("run-a").onchange = event => { runA=Number(event.target.value); update(); };
+$("run-b").onchange = event => { runB=Number(event.target.value); update(); };
+$("normal-mode").onclick = () => { difference=false; update(); };
+$("difference-mode").onclick = () => { difference=true; update(); };
+$("category").onchange = event => selectClass(Number(event.target.value),null);
+$("gallery-match").onchange = () => { galleryPage=0; drawGallery(); };
+$("clear-filter").onclick = () => selectClass(selectedClass,null);
+$("previous").onclick = () => { galleryPage--; drawGallery(); };
+$("next").onclick = () => { galleryPage++; drawGallery(); };
+$("threshold").oninput = () => { $("threshold-value").textContent=$("threshold").value+"%"; updateEdges(); };
+$("edge-limit").onchange = updateEdges;
+$("motion").onclick = () => {
+  moving=!moving; $("motion").textContent=moving ? "Pause layout" : "Resume layout";
+  $("motion").setAttribute("aria-pressed",moving);
+};
+$("reset").onclick = resetNodes;
+function saveCanvas(id) {
+  const link=document.createElement("a");
+  link.download="shrec-"+id+"-"+DATA.split+".png"; link.href=$(id).toDataURL("image/png"); link.click();
+}
+$("save-matrix").onclick = () => saveCanvas("matrix");
+$("save-graph").onclick = () => saveCanvas("graph");
+window.addEventListener("resize",resizeGraph);
+resizeGraph(); update(); animate();
+</script>
+</body>
+</html>

@@ -184,6 +184,23 @@ Use Point-MAE as a published ModelNet40 classification reference. Record pretrai
 
 For the final submission, put the code in one ZIP and add the command that regenerates each report table and figure to this README. The current run commands generate the underlying metrics and caches. Keep dataset archives and model weights out of the submission.
 
+## Explore SHREC confusions and shapes
+
+`visualize_shrec.py` exports an offline HTML viewer with a row-normalized confusion matrix, an A-minus-B difference matrix, a directed draggable confusion graph and rotatable point-cloud examples. Select two runs, click matrix cells or graph nodes/edges, and compare the corresponding predictions. Edges encode per-true-class error rates, with a threshold and maximum edge count. Matrix differences use percentage points. Node positions persist when changing runs.
+
+```sh
+# Export completed runs while training continues. CPU inference uses two threads.
+python visualize_shrec.py --predict --device cpu --cpu-threads 2
+# Later, after model selection, explicitly export held-out test predictions.
+python visualize_shrec.py --split test --predict --device cpu --out results/shrec-test-viewer.html
+```
+
+The defaults read `runs/shrec-e200-ablation` and `data/shrec11-ablation-k8`. Set `--runs` and `--cache` for other locations. Only completed runs with `metrics.json` are included. Regenerate the viewer as more runs finish. Open `results/shrec-viewer.html` directly in a browser. It embeds its data and uses no external scripts or network requests. Copy that one file to another computer to explore it offline.
+
+With `--predict`, saved checkpoints are evaluated on cached inputs and every displayed object has a true label and a prediction per run. Selecting an error shows actual misclassified objects. Without that flag, the viewer uses recorded confusion matrices and labels the gallery as class examples. All compared runs must use the same class order and validation split seed. The exporter checks prediction matrices against recorded scores and checks class support against the cache. Use the original cache and checkpoints for each experiment.
+
+The 10/10 SHREC split yields one validation shape per class, so validation graphs are coarse and suited to exploration during training. Use final held-out results across multiple seeds to check whether confusion patterns persist. Shapes use at most 512 display points; prediction uses the full cached model input. The graph and matrix have PNG export buttons. The generated viewer includes per-run predictions and object identifiers, and is a snapshot of completed runs at export time.
+
 ## Transfer the repository
 
 Still pending before the final submission are workstation validation of all four paths and their timers, measured experiment artifacts, exact figure/table regeneration commands for the final results, and confirmation of Utonia pretraining provenance. This README records the current plan and commands. Dataset files, caches, checkpoints, package versions and completed results must accompany the experiment record separately.
