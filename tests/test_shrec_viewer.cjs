@@ -17,7 +17,8 @@ class Element {
   setAttribute(name, value) { this[name] = value; }
   getContext() {
     return new Proxy({}, {
-      get: (object, key) => object[key] || (() => {}),
+      get: (object, key) => key === "arc" ? (...values) => { this.lastArc = values; } :
+        object[key] || (() => {}),
       set: (object, key, value) => { object[key] = value; return true; }
     });
   }
@@ -59,6 +60,9 @@ const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 new vm.Script(script).runInContext(context);
 const evaluate = code => vm.runInContext(code, context);
 assert.strictEqual(evaluate("graphEdges.length"), 3);
+assert.strictEqual(evaluate("graphEdges.every(edge => edge.source < edge.target && edge.weight === .25)"), true);
+assert.strictEqual(evaluate("edgeTargetLength(.8) < edgeTargetLength(.2)"), true);
+assert.strictEqual(evaluate("edgeSpring({x:0,y:0},{x:300,y:0},.8)[0] > edgeSpring({x:0,y:0},{x:300,y:0},.2)[0]"), true);
 assert.strictEqual(evaluate("normalize([[1,1],[0,0]])[0][0]"), .5);
 assert.strictEqual(evaluate("normalize([[1,1],[0,0]])[1][0]"), 0);
 document.getElementById("difference-mode").onclick();
@@ -87,7 +91,28 @@ evaluate(`
   graph.onpointerup({clientX: oldX + 25, clientY: nodes[1].y});
 `);
 assert.strictEqual(evaluate("nodes[1].fixed"), true);
-document.getElementById("threshold").value = "60";
+evaluate(`
+  nodes = [
+    {x:100,y:100,vx:0,vy:0}, {x:300,y:100,vx:0,vy:0}, {x:500,y:400,vx:0,vy:0}
+  ];
+  drawGraph();
+  graph.onpointerdown({clientX:200,clientY:100,pointerId:1});
+  graph.onpointerup({clientX:200,clientY:100});
+`);
+assert.strictEqual(evaluate("selectedPair.join(',')"), "0,1");
+assert.strictEqual(document.getElementById("gallery").children.length, 1);
+assert.strictEqual(document.getElementById("gallery-title").textContent, "a \u2194 b");
+evaluate("normalizedA=[[.2,.8,0],[.4,.6,0],[0,0,1]]; updateEdges()");
+assert.strictEqual(evaluate("graphEdges.length"), 1);
+assert.ok(Math.abs(evaluate("graphEdges[0].weight")-.6) < 1e-10);
+const cloud = new Element("canvas");
+context.cloud = cloud;
+evaluate("pointCloud(cloud,[[1,0,0]])");
+const initialX = cloud.lastArc[0];
+cloud.onpointerdown({clientX:0,clientY:0,pointerId:1});
+cloud.onpointermove({clientX:10,clientY:0});
+assert.ok(cloud.lastArc[0] > initialX, "horizontal drag must use the corrected yaw direction");
+document.getElementById("threshold").value = "70";
 document.getElementById("threshold").oninput();
 assert.strictEqual(evaluate("graphEdges.length"), 0);
-console.log("Passed viewer normalization, difference mode, gallery filtering, node selection, dragging and thresholds.");
+console.log("Passed normalization, linked galleries, undirected weights, spring lengths, graph interaction and rotation direction.");

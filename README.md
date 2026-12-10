@@ -186,7 +186,7 @@ For the final submission, put the code in one ZIP and add the command that regen
 
 ## Explore SHREC confusions and shapes
 
-`visualize_shrec.py` exports an offline HTML viewer with a row-normalized confusion matrix, an A-minus-B difference matrix, a directed draggable confusion graph and rotatable point-cloud examples. Select two runs, click matrix cells or graph nodes/edges, and compare the corresponding predictions. Edges encode per-true-class error rates, with a threshold and maximum edge count. Matrix differences use percentage points. Node positions persist when changing runs.
+`visualize_shrec.py` exports an offline HTML viewer with a row-normalized confusion matrix, an A-minus-B difference matrix, an undirected draggable confusion similarity graph and rotatable point-cloud examples. Select two runs, click matrix cells or graph nodes/edges, and compare the corresponding predictions. Each edge averages the two class-normalized error rates. Stronger confusion gives thicker edges, shorter spring target lengths and stronger attraction. Actual distances also reflect other graph forces. Clicking an edge shows misclassifications in both directions. The threshold and edge limit control visible pairs. Matrix differences use percentage points. Node positions persist when changing runs.
 
 ```sh
 # Export completed runs while training continues. CPU inference uses two threads.
