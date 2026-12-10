@@ -90,7 +90,8 @@ def end_to_end_latency(model, args, manifest, rows, device, count):
             ops = point_operators(x, metadata["k"])
             ops["evecs"] = ops["evecs"].astype(np.float16)
             return {name: value.unsqueeze(0) for name, value in train.diffusion_input({"x": x, **ops}).items()}
-    elif args.input in {"coeff", "coeff-dna", "coeff-dna-hks-energy", "invariant"} and manifest["laplacian"] in {"points", "points-graph"}:
+    elif args.input in ({"coeff", "coeff-dna", "coeff-dna-hks-energy", "invariant", "all"}
+                       | set(train.ABLATION_FEATURES)) and manifest["laplacian"] in {"points", "points-graph"}:
         import spectral
         from prepare import spectrum
 
@@ -100,7 +101,9 @@ def end_to_end_latency(model, args, manifest, rows, device, count):
                 stiffness, mass = spectral.unweighted_like(stiffness), np.ones(len(x))
             else:
                 mass = mass / mass.sum()
-            needs_summaries = args.input in {"coeff-dna-hks-energy", "invariant"}
+            needs_summaries = (args.input in {"coeff-dna-hks-energy", "invariant", "all"}
+                               or any(group in {"heat", "hks", "energy"}
+                                      for group in train.ABLATION_FEATURES.get(args.input, ())))
             modes = max(manifest["k"]) if needs_summaries else args.k
             coeff, _, _, _, eigenvalues, _, extra = spectrum(x, stiffness, mass, modes, rng, needs_summaries)
             sample = {"coeff": coeff, "eigenvalues": eigenvalues, **(extra or {})}

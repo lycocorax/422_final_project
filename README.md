@@ -59,6 +59,23 @@ An existing geometric point-cloud cache already has HKS and energy, so it can be
 
 ## Secondary benchmark on SHREC11
 
+### Full SHREC ablation runner
+
+`run_shrec.py` runs PointNet, frozen Utonia plus linear head, DiffusionNet, and 31 MLP feature configurations per training seed. The MLP grid takes every subset of DNA, heat trace, HKS and band energy, with coefficient inclusion as a second factor. It includes 15 matched pairs and the coefficient-only reference. The empty input is omitted because a classifier needs an input feature. Architecture width and depth stay fixed, while parameter counts vary with feature dimension.
+
+Use a fresh single-budget cache so all summaries and coefficients use the same spectral budget. The default is `k = 8`, which is a starting choice for SHREC and still requires SHREC validation. DiffusionNet uses its separate operator budget, 128 by default. Organize SHREC first, activate the environment and clone the DiffusionNet dependency, then run:
+
+```sh
+CUDA_VISIBLE_DEVICES=0 python run_shrec.py --prepare --dry-run
+CUDA_VISIBLE_DEVICES=0 python run_shrec.py --prepare
+# Add further training seeds using the existing cache.
+CUDA_VISIBLE_DEVICES=0 python run_shrec.py --seeds 43 44
+# Measure validation inference with the other GPU idle.
+CUDA_VISIBLE_DEVICES=0 python run_shrec.py --seeds 42 43 44 --evaluate
+```
+
+All runs use 200 epochs, split seed 42, augmentation off and fresh output directories under `runs/shrec-e200-ablation`. Completed runs with matching configurations are skipped. Interrupted runs require inspection or a new output root. Use `--prepare` once, since it rebuilds Utonia and DiffusionNet artifacts. Validation remains the selection split, and official test evaluation is a later step after configurations are fixed. Thirty-four runs are launched per seed, or 102 runs across three seeds. Keep the per-run metrics, cache manifest and split file with the results.
+
 After extracting the original numbered OFF meshes and downloading the category file, organize them once. This copies the source files, uses a fixed seed-0 10/10 split per class, and saves `split.json`. Choose a fresh output directory.
 
 ```sh

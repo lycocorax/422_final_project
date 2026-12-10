@@ -12,6 +12,7 @@
 import argparse
 import json
 import time
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -28,7 +29,14 @@ VECTOR_FEATURES = {
     "dna": ["shape_dna"], "heat": ["heat_trace"], "hks": ["hks"], "energy": ["band_energy"],
     "invariant": ["shape_dna", "heat_trace", "hks", "band_energy"],
 }
-VECTOR_INPUTS = {"coeff", "coeff-dna", "coeff-dna-hks-energy", "all", "utonia", *VECTOR_FEATURES}
+# All nonempty subsets of four summaries, with coefficients independently included.
+ABLATION_FEATURES = {"coeff": ("coeff",)}
+for size in range(1, 5):
+    for groups in combinations(("dna", "heat", "hks", "energy"), size):
+        ABLATION_FEATURES["-".join(groups)] = groups
+        ABLATION_FEATURES["coeff-" + "-".join(groups)] = ("coeff", *groups)
+VECTOR_INPUTS = {"coeff", "coeff-dna", "coeff-dna-hks-energy", "all", "utonia",
+                 *VECTOR_FEATURES, *ABLATION_FEATURES}
 COMPATIBLE = {
     **{name: POINT_INPUTS for name in models.POINT_MODELS},
     "mlp": VECTOR_INPUTS, "linear": VECTOR_INPUTS, "tokens": {"tokens"}, "diffusionnet": {"diffusion"},
@@ -68,6 +76,9 @@ def read_input(sample, name, k, points):
         return np.concatenate([sample["coeff"][:k].ravel(), log_eigenvalues])
     if name == "coeff-dna-hks-energy":
         return np.concatenate([read_input(sample, "coeff-dna", k, points), sample["hks"], sample["band_energy"]])
+    if name in ABLATION_FEATURES and len(ABLATION_FEATURES[name]) > 1:
+        return np.concatenate([read_input(sample, group, k, points).ravel()
+                               for group in ABLATION_FEATURES[name]])
     if name == "all":
         return np.concatenate([sample["coeff"][:k].ravel(), read_input(sample, "invariant", k, points)])
     if name == "tokens":
@@ -210,13 +221,15 @@ def check_args(args, manifest):
         raise ValueError(f"--model {args.model} takes --input from {sorted(COMPATIBLE[args.model])}")
     spectral_input = args.input not in {"raw", "utonia", "diffusion"}
     if spectral_input:
-        prefix_inputs = {"coeff", "coeff-dna", "coeff-dna-hks-energy", "dna", "invariant", "all", "tokens"}
+        prefix_inputs = {"coeff", "coeff-dna", "coeff-dna-hks-energy", "dna", "invariant", "all", "tokens",
+                         *ABLATION_FEATURES}
         if args.input in prefix_inputs:
             if not 1 <= args.k <= max(manifest["k"]):
                 raise ValueError(f"choose --k between 1 and {max(manifest['k'])}")
         elif args.k not in manifest["k"]:
             raise ValueError(f"choose --k from cache values {manifest['k']}")
-    needs_features = args.input in VECTOR_FEATURES or args.input in {"all", "coeff-dna-hks-energy"}
+    needs_features = (args.input in VECTOR_FEATURES or args.input in {"all", "coeff-dna-hks-energy"}
+                      or any(group != "coeff" for group in ABLATION_FEATURES.get(args.input, ())))
     if needs_features and manifest.get("laplacian", "graph") not in ("cotan", "robust", "points"):
         raise ValueError("invariant features need a cache prepared with a geometric Laplacian")
     if args.points is None:
