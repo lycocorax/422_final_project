@@ -43,7 +43,7 @@ Use the first `k` positive Laplacian modes. Each mode contributes three XYZ proj
 
 Include `coeff-dna-hks-energy` as the third MLP variant, using the same split, training seeds and budget as `coeff` and `coeff-dna`. This tests adding HKS and energy together. The existing `all` input additionally includes heat trace. With the default 16 heat times and 16 energy bands, the new input has `4k + 64` values, or 96 at `k = 8`.
 
-The team reports that `k = 8` performed best in its sweep. Use it as the leading candidate and include it in the augmented-input comparison. Record the winning input variant, validation metric, split seed, training budget and artifact path before treating it as the selected configuration. The augmented input still needs validation because adding summaries may change the preferred mode count. If the existing cache omits 8 from `manifest.json`'s mode list, prepare a fresh cache that includes `--k 8 16 32 64` before running these commands.
+The team reports that `k = 8` performed best in its sweep. Use it as the leading candidate and include it in the augmented-input comparison. Record the winning input variant, validation metric, split seed, training budget and artifact path before treating it as the selected configuration. The augmented input still needs validation because adding summaries may change the preferred mode count. Coefficient and DNA inputs can select any positive `k` up to the cache's largest stored mode count, including 8 from a cache prepared with `--k 16 32 64`. Reconstructions require an explicitly prepared mode count.
 
 ```sh
 python train.py --cache data/mn40-points --out runs/main-coeff-dna-hks-energy-k8-s42 --model mlp --input coeff-dna-hks-energy --k 8 --epochs 100 --seed 42 --split-seed 42 --device cuda

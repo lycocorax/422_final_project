@@ -209,8 +209,13 @@ def check_args(args, manifest):
     if args.input not in COMPATIBLE[args.model]:
         raise ValueError(f"--model {args.model} takes --input from {sorted(COMPATIBLE[args.model])}")
     spectral_input = args.input not in {"raw", "utonia", "diffusion"}
-    if spectral_input and args.k not in manifest["k"]:
-        raise ValueError(f"choose --k from cache values {manifest['k']}")
+    if spectral_input:
+        prefix_inputs = {"coeff", "coeff-dna", "coeff-dna-hks-energy", "dna", "invariant", "all", "tokens"}
+        if args.input in prefix_inputs:
+            if not 1 <= args.k <= max(manifest["k"]):
+                raise ValueError(f"choose --k between 1 and {max(manifest['k'])}")
+        elif args.k not in manifest["k"]:
+            raise ValueError(f"choose --k from cache values {manifest['k']}")
     needs_features = args.input in VECTOR_FEATURES or args.input in {"all", "coeff-dna-hks-energy"}
     if needs_features and manifest.get("laplacian", "graph") not in ("cotan", "robust", "points"):
         raise ValueError("invariant features need a cache prepared with a geometric Laplacian")
