@@ -22,6 +22,18 @@ select { width:100%; min-width:0; text-overflow:ellipsis; }
 label { font-size:12px; font-weight:600; display:block; }
 .muted { color:var(--muted); font-size:12px; }
 .controls { display:grid; grid-template-columns:1fr 1fr; gap:18px; background:white; padding:18px; border:1px solid var(--line); border-radius:10px; }
+.results-panel { margin-top:18px; }
+.results-scroll { overflow:auto; max-height:265px; }
+.results { width:100%; border-collapse:separate; border-spacing:0; font-size:12px; font-variant-numeric:tabular-nums; }
+.results th,.results td { border-bottom:1px solid var(--line); padding:6px 8px; text-align:right; white-space:nowrap; }
+.results thead { position:sticky; top:0; z-index:1; background:#edf2ef; }
+.results thead th[colspan] { text-align:center; }
+.results th:first-child { text-align:left; }
+.results tbody th { font-weight:600; }
+.results tr[data-selected=true] { background:#edf4f1; }
+.results .buttons { flex-wrap:nowrap; }
+.metric-help { background:transparent; border:0; padding:0; font-weight:inherit; border-radius:2px; text-decoration:underline dotted; text-underline-offset:3px; }
+#metric-description { min-height:1.5em; }
 .stats { display:flex; gap:30px; flex-wrap:wrap; padding:16px 0; }
 .stat strong { font-size:23px; display:block; font-weight:600; font-variant-numeric:tabular-nums; }
 .stat span { color:var(--muted); font-size:12px; }
@@ -65,6 +77,25 @@ label { font-size:12px; font-weight:600; display:block; }
     <label>Selected run A<select id="run-a"></select></label>
     <label>Comparison run B<select id="run-b"></select></label>
   </div>
+  <section class="panel results-panel" aria-labelledby="results-heading">
+    <h2 id="results-heading">Run results</h2>
+    <p class="muted" id="metric-description" aria-live="polite">Choose A or B to compare runs. Hover over or select a metric heading for details.</p>
+    <div class="results-scroll" tabindex="0" role="region" aria-label="Run results table">
+      <table class="results" aria-labelledby="results-heading">
+        <thead>
+          <tr>
+            <th rowspan="2" scope="col">Configuration</th>
+            <th rowspan="2" scope="col">Compare</th>
+            <th colspan="3" scope="colgroup">Accuracy</th>
+            <th colspan="4" scope="colgroup">Training (s)</th>
+            <th colspan="4" scope="colgroup">CPU inference (ms per shape)</th>
+          </tr>
+          <tr id="metric-headings"></tr>
+        </thead>
+        <tbody id="results-body"></tbody>
+      </table>
+    </div>
+  </section>
   <div class="stats" id="stats"></div>
   <div class="workspace">
     <section class="panel">
@@ -84,12 +115,12 @@ label { font-size:12px; font-weight:600; display:block; }
     <section class="panel">
       <div class="panel-head"><h2>Confusion graph</h2><div class="buttons"><button id="motion" aria-pressed="true">Pause layout</button><button id="reset">Reset layout</button><button id="save-graph">Save PNG</button></div></div>
       <div class="graph-controls">
-        <label>Minimum mutual confusion <input id="threshold" type="range" min="0" max="100" value="5"><span id="threshold-value">5%</span></label>
+        <label>Minimum mutual confusion <input id="threshold" type="range" min="0" max="100" value="0"><span id="threshold-value">0%</span></label>
         <label>Max edges <select id="edge-limit"><option>30</option><option selected>60</option><option>120</option><option>300</option></select></label>
       </div>
       <canvas id="graph" tabindex="0" aria-label="Undirected confusion similarity graph. Drag nodes to move them. Click nodes or edges to inspect shapes."></canvas>
       <p id="edge-info" role="status"></p>
-      <p class="muted">Connected categories were confused in either direction. Mutual confusion is the average of the two class-normalized error rates. Stronger confusion gives thicker lines and shorter target distances. Disconnected groups have separate layout centers; unconnected categories repel more strongly. Groups follow the currently visible edges. Node color shows class accuracy.</p>
+      <p class="muted">Edge thickness and spring length use the total mistakes in both directions. More mistakes make an edge thicker and shorter. The threshold filters by the average of the two class-normalized error rates. Drag a node and release it to let the springs pull it back into its group. Node color shows class accuracy.</p>
     </section>
   </div>
   <section class="panel gallery-section">
@@ -121,7 +152,7 @@ let normalizedA, normalizedB, graphEdges = [], matrixGeometry;
 let moving = true, draggedNode = null, dragStart = null, dragMoved = false;
 const graph = $("graph");
 let nodes = [], graphWidth = 600, graphHeight = 500;
-let neighbors = [], componentOf = [], groupCenters = [];
+let componentOf = [], groups = [], groupCenters = [], lengthScale = 1;
 const percent = value => (value * 100).toFixed(1) + "%";
 const text = (parent, tag, value, className) => {
   const element = document.createElement(tag);
@@ -147,13 +178,67 @@ DATA.runs.forEach((run, i) => {
   option($("run-b"), i, run.name);
 });
 classes.forEach((name, i) => option($("category"), i, name));
-$("run-b").value = runB;
 $("context").textContent = DATA.cache + " · " + DATA.split + " split · " + DATA.objects.length +
   " objects · " + count + " classes · " + DATA.runs.length + " completed runs";
 $("notes").textContent = "Confusion patterns support hypotheses about shape cues. Inspect individual examples and controlled perturbations before attributing errors to a geometric feature. " +
   (DATA.split === "validation" ? "Validation is used for model selection. With one object per class, a single error changes that class's accuracy by 100 percentage points." :
   "These are held-out test results. Freeze configurations before using this split.") +
   " Missing-support rows are shown in gray. Graph edges omit correct predictions.";
+const metricColumns = [
+  ["Val. (%)", "Percentage of validation shapes classified correctly by the saved checkpoint.", run => run.validation_accuracy, percent],
+  ["Test (%)", "Percentage of held-out test shapes classified correctly by the saved checkpoint.", run => run.test_accuracy, percent],
+  ["Change (pp)", "Test accuracy minus validation accuracy in percentage points, calculated before rounding.",
+    run => run.test_accuracy == null || run.validation_accuracy == null ? null : 100*(run.test_accuracy-run.validation_accuracy),
+    value => (value > 0 ? "+" : "") + value.toFixed(1)],
+  ["Loops", "Time spent in the training and validation loops across epochs.", run => run.training_seconds, seconds],
+  ["Fit", "Wall-clock time for the training run, including input loading, training, validation and checkpointing.", run => run.fit_seconds, seconds],
+  ["Prep", "Reported setup time for the shared shape cache and any model-specific preparation. For Utonia, this includes frozen feature extraction.",
+    run => run.reported_timing?.prep_seconds, seconds],
+  ["Total", "Reported preparation time plus fit wall time.", run => run.reported_timing?.total_seconds, seconds],
+  ["Prep", "Median online preprocessing time on CPU, measured one validation shape at a time from sampled points. Utonia also uses precomputed normals.",
+    run => run.reported_timing?.cpu_prep_ms, milliseconds],
+  ["Predict", "Median CPU forward pass and class prediction time with inputs already prepared, measured at batch size one.",
+    run => run.reported_timing?.cpu_predict_ms, milliseconds],
+  ["Total p50", "Median end-to-end CPU latency at batch size one on the validation shapes. It includes online preprocessing, input handoff and prediction.",
+    run => run.reported_timing?.cpu_p50_ms, milliseconds],
+  ["Total p95", "95th percentile of end-to-end CPU latency on the validation shapes, including online preprocessing, input handoff and prediction.",
+    run => run.reported_timing?.cpu_p95_ms, milliseconds],
+];
+function seconds(value) { return value.toFixed(2); }
+function milliseconds(value) { return value.toFixed(3); }
+
+metricColumns.forEach(([label,description]) => {
+  const header = text($("metric-headings"), "th", "");
+  header.setAttribute("scope","col");
+  const help = text(header,"button",label,"metric-help");
+  help.title = description;
+  help.onclick = () => { $("metric-description").textContent = description; };
+});
+const resultControls = [];
+DATA.runs.map((run,index) => ({run,index}))
+  .sort((a,b) => b.run.accuracy - a.run.accuracy || a.run.name.localeCompare(b.run.name))
+  .forEach(({run,index}) => {
+    const row = text($("results-body"),"tr","");
+    text(row,"th",run.name).setAttribute("scope","row");
+    const buttons = text(text(row,"td",""),"div","","buttons");
+    const assignA = text(buttons,"button","A");
+    const assignB = text(buttons,"button","B");
+    assignA.setAttribute("aria-label","Select " + run.name + " as run A");
+    assignB.setAttribute("aria-label","Select " + run.name + " as run B");
+    assignA.onclick = () => selectRun("a",index);
+    assignB.onclick = () => selectRun("b",index);
+    resultControls[index] = {row,assignA,assignB};
+    metricColumns.forEach(([, ,valueFor,format]) => {
+      const value = valueFor(run);
+      const cell = text(row,"td",Number.isFinite(value) ? format(value) : "—");
+      if (!Number.isFinite(value)) cell.title = "Metric unavailable for this run";
+    });
+  });
+function selectRun(slot,index) {
+  if (slot === "a") runA = index;
+  else runB = index;
+  update();
+}
 function canvasContext(canvas, width, height) {
   const scale = window.devicePixelRatio || 1;
   canvas.width = Math.round(width * scale);
@@ -232,20 +317,16 @@ $("matrix").onclick = event => {
   }
 };
 function resetNodes() {
-  nodes = classes.map((name, i) => {
-    const angle = 2 * Math.PI * i / count;
-    return {x:graphWidth / 2 + Math.cos(angle) * graphWidth * 0.34,
-      y:graphHeight / 2 + Math.sin(angle) * graphHeight * 0.34, vx:0, vy:0, fixed:false};
-  });
-  if (graphEdges.length || normalizedA) arrangeGroups();
+  nodes = classes.map(() => ({}));
+  arrangeGroups();
 }
 function arrangeGroups() {
-  neighbors = Array.from({length:count}, () => new Set());
+  const neighbors = Array.from({length:count}, () => []);
   graphEdges.forEach(({source,target}) => {
-    neighbors[source].add(target); neighbors[target].add(source);
+    neighbors[source].push(target); neighbors[target].push(source);
   });
   componentOf = Array(count).fill(-1);
-  const groups = [];
+  groups = [];
   for (let start=0; start<count; start++) {
     if (componentOf[start] !== -1) continue;
     const group = [start], id = groups.length;
@@ -259,22 +340,45 @@ function arrangeGroups() {
     }
     groups.push(group);
   }
-  const columns = Math.max(1,Math.ceil(Math.sqrt(groups.length*graphWidth/graphHeight)));
-  const rows = Math.ceil(groups.length/columns);
-  const cellWidth = graphWidth/columns, cellHeight = graphHeight/rows;
-  groupCenters = groups.map((group,index) => ({
-    x:(index%columns+.5)*cellWidth,
-    y:(Math.floor(index/columns)+.5)*cellHeight,
-    radius:Math.min(cellWidth,cellHeight)*.32,
+  // Give larger components more room and keep every slot inside the canvas.
+  groupCenters = [];
+  function place(ids, left, top, width, height) {
+    if (ids.length === 1) {
+      groupCenters[ids[0]] = {
+        x:left + width/2, y:top + height/2, width, height,
+      };
+      return;
+    }
+    const size = ids.reduce((sum,id) => sum + groups[id].length, 0);
+    let split = 1, firstSize = groups[ids[0]].length;
+    while (split < ids.length - 1 && firstSize + groups[ids[split]].length/2 < size/2) {
+      firstSize += groups[ids[split++]].length;
+    }
+    const fraction = Math.max(.24, Math.min(.76, firstSize/size));
+    const first = ids.slice(0,split), remaining = ids.slice(split);
+    if (width >= height) {
+      place(first,left,top,width*fraction,height);
+      place(remaining,left+width*fraction,top,width*(1-fraction),height);
+    } else {
+      place(first,left,top,width,height*fraction);
+      place(remaining,left,top+height*fraction,width,height*(1-fraction));
+    }
+  }
+  const ids = groups.map((_,id) => id).sort((a,b) => groups[b].length - groups[a].length);
+  const insetX = Math.min(42, graphWidth*.08), insetY = 40;
+  place(ids,insetX,insetY,graphWidth-2*insetX,graphHeight-2*insetY);
+  lengthScale = Math.min(1, ...ids.filter(id => groups[id].length > 1).map(id => {
+    const {width,height} = groupCenters[id];
+    return Math.max(.42, (Math.min(width,height)-20)/122);
   }));
   groups.forEach((group,index) => {
     const center=groupCenters[index];
     group.forEach((member,position) => {
       const angle=2*Math.PI*position/group.length;
-      const radius=group.length===1 ? 0 : center.radius*.65;
+      const radius=group.length===1 ? 0 : Math.min(center.width,center.height)*.28;
       Object.assign(nodes[member],{
         x:center.x+Math.cos(angle)*radius, y:center.y+Math.sin(angle)*radius,
-        vx:0,vy:0,fixed:false,
+        vx:0,vy:0,
       });
     });
   });
@@ -282,11 +386,13 @@ function arrangeGroups() {
 function updateEdges() {
   const minimum = Number($("threshold").value) / 100;
   graphEdges = [];
+  const matrix = DATA.runs[runA].matrix;
   normalizedA.forEach((row, source) => row.forEach((forward, target) => {
     const weight = (forward + normalizedA[target][source]) / 2;
-    if (source < target && weight > 0 && weight >= minimum) graphEdges.push({source, target, weight});
+    const mistakes = matrix[source][target] + matrix[target][source];
+    if (source < target && mistakes > 0 && weight >= minimum) graphEdges.push({source, target, weight, mistakes});
   }));
-  graphEdges.sort((a,b) => b.weight - a.weight || a.source - b.source || a.target - b.target);
+  graphEdges.sort((a,b) => b.mistakes - a.mistakes || a.source - b.source || a.target - b.target);
   const available = graphEdges.length;
   graphEdges = graphEdges.slice(0, Number($("edge-limit").value));
   arrangeGroups();
@@ -302,7 +408,7 @@ function drawGraph() {
     const tx = b.x - Math.cos(angle) * 12, ty = b.y - Math.sin(angle) * 12;
     edge.segment = [sx,sy,tx,ty];
     ctx.strokeStyle = edge.source === selectedClass || edge.target === selectedClass ? "#bd4c27" : "rgba(65,96,108,.28)";
-    ctx.lineWidth = 0.7 + 8 * edge.weight;
+    ctx.lineWidth = edgeWidth(edge.mistakes);
     ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(tx,ty); ctx.stroke();
   });
   nodes.forEach((node, i) => {
@@ -315,39 +421,58 @@ function drawGraph() {
     ctx.fillStyle = "#263f4b"; ctx.fillText(classes[i],node.x,node.y + 24);
   });
 }
-function edgeTargetLength(weight) {
-  return 210 - 155 * Math.sqrt(weight);
+function edgeTargetLength(mistakes) {
+  return 42 + 80 / Math.sqrt(mistakes);
 }
-function edgeSpring(a, b, weight, maxLength=Infinity) {
+function edgeWidth(mistakes) {
+  return 1.1 + 5.5 * (1 - 1 / Math.sqrt(mistakes));
+}
+function edgeSpring(a, b, mistakes) {
   const dx = b.x-a.x, dy = b.y-a.y;
-  const distance = Math.max(1,Math.hypot(dx,dy));
-  const target=Math.min(edgeTargetLength(weight),maxLength*(1-.5*Math.sqrt(weight)));
-  const force = (distance-target) * (.025 + .04*weight) / distance;
-  return [dx*force,dy*force];
+  const distance = Math.hypot(dx,dy);
+  const target = edgeTargetLength(mistakes) * lengthScale;
+  const strength = .065 + .035 * (1 - 1 / Math.sqrt(mistakes));
+  const force = (distance-target) * strength;
+  return distance ? [dx*force/distance, dy*force/distance] : [force,0];
 }
 function animate() {
   if (moving && nodes.length) {
-    nodes.forEach((node, i) => {
-      if (node.fixed || i === draggedNode) return;
-      const center=groupCenters[componentOf[i]];
-      let fx = (center.x-node.x)*.025, fy = (center.y-node.y)*.025;
-      nodes.forEach((other, j) => {
-        if (i === j) return;
-        const dx = node.x - other.x, dy = node.y - other.y, d2 = Math.max(80,dx*dx+dy*dy);
-        const connected=neighbors[i].has(j);
-        const sameGroup=componentOf[i]===componentOf[j];
-        const strength=connected ? 8 : sameGroup ? 45 : 160;
-        fx += dx * strength / d2; fy += dy * strength / d2;
+    const forces = nodes.map(() => [0,0]);
+    groups.forEach((group,id) => {
+      const center = groupCenters[id];
+      const meanX = group.reduce((sum,i) => sum + nodes[i].x, 0)/group.length;
+      const meanY = group.reduce((sum,i) => sum + nodes[i].y, 0)/group.length;
+      const halfWidth = Math.max(0, center.width/2-14);
+      const halfHeight = Math.max(0, center.height/2-18);
+      group.forEach(i => {
+        const dx = nodes[i].x-center.x, dy = nodes[i].y-center.y;
+        forces[i][0] = (center.x-meanX)*.035 + (Math.max(-halfWidth,Math.min(halfWidth,dx))-dx)*.11;
+        forces[i][1] = (center.y-meanY)*.035 + (Math.max(-halfHeight,Math.min(halfHeight,dy))-dy)*.11;
       });
-      graphEdges.forEach(edge => {
-        if (edge.source !== i && edge.target !== i) return;
-        const other = nodes[edge.source === i ? edge.target : edge.source];
-        const [springX,springY] = edgeSpring(node,other,edge.weight,center.radius*1.5);
-        fx += springX; fy += springY;
-      });
-      node.vx = (node.vx + fx) * .75; node.vy = (node.vy + fy) * .75;
-      node.x = Math.max(35,Math.min(graphWidth-35,node.x+node.vx));
-      node.y = Math.max(20,Math.min(graphHeight-35,node.y+node.vy));
+    });
+    for (let i=0; i<nodes.length; i++) {
+      for (let j=i+1; j<nodes.length; j++) {
+        const dx = nodes[j].x-nodes[i].x, dy = nodes[j].y-nodes[i].y;
+        const distance = Math.hypot(dx,dy);
+        const clearance = componentOf[i] === componentOf[j] ? 28 : 46;
+        if (distance >= clearance) continue;
+        const push = (clearance-distance)*.085;
+        const x = distance ? dx*push/distance : push;
+        const y = distance ? dy*push/distance : 0;
+        forces[i][0] -= x; forces[i][1] -= y;
+        forces[j][0] += x; forces[j][1] += y;
+      }
+    }
+    graphEdges.forEach(({source,target,mistakes}) => {
+      const [x,y] = edgeSpring(nodes[source],nodes[target],mistakes);
+      forces[source][0] += x; forces[source][1] += y;
+      forces[target][0] -= x; forces[target][1] -= y;
+    });
+    nodes.forEach((node,i) => {
+      if (i === draggedNode) return;
+      node.vx = (node.vx + forces[i][0]) * .78;
+      node.vy = (node.vy + forces[i][1]) * .78;
+      node.x += node.vx; node.y += node.vy;
     });
   }
   drawGraph(); requestAnimationFrame(animate);
@@ -366,7 +491,9 @@ graph.onpointermove = event => {
   const [x,y] = graphPoint(event);
   if (dragStart && Math.hypot(x-dragStart[0],y-dragStart[1]) > 4) dragMoved = true;
   if (draggedNode !== null && dragMoved) {
-    Object.assign(nodes[draggedNode],{x,y,fixed:true,vx:0,vy:0});
+    Object.assign(nodes[draggedNode],{
+      x:Math.max(12,Math.min(graphWidth-12,x)), y:Math.max(12,Math.min(graphHeight-26,y)), vx:0,vy:0,
+    });
   }
 };
 graph.onpointerup = event => {
@@ -375,6 +502,7 @@ graph.onpointerup = event => {
     else {
       const [x,y] = graphPoint(event);
       const hit = graphEdges.find(edge => {
+        if (!edge.segment) return false;
         const [sx,sy,tx,ty] = edge.segment;
         const t = Math.max(0,Math.min(1,((x-sx)*(tx-sx)+(y-sy)*(ty-sy))/Math.max(1,(tx-sx)**2+(ty-sy)**2)));
         return Math.hypot(x-sx-t*(tx-sx),y-sy-t*(ty-sy)) < 7;
@@ -385,7 +513,7 @@ graph.onpointerup = event => {
         selectedPair=[hit.source,hit.target]; galleryPage=0;
         drawMatrix(); drawGallery();
         $("matrix-info").textContent = describeCell(hit.source,hit.target) + " · " +
-          describeCell(hit.target,hit.source) + " · mutual " + percent(hit.weight);
+          describeCell(hit.target,hit.source) + " · " + hit.mistakes + " total mistakes · mutual " + percent(hit.weight);
       }
     }
   }
@@ -468,6 +596,13 @@ function selectClass(row, prediction) {
     classes[row] + " · class accuracy " + percent(normalizedA[row][row]) : describeCell(row,prediction);
 }
 function update() {
+  $("run-a").value = runA;
+  $("run-b").value = runB;
+  resultControls.forEach(({row,assignA,assignB},index) => {
+    row.setAttribute("data-selected",index === runA || index === runB);
+    assignA.setAttribute("aria-pressed",index === runA);
+    assignB.setAttribute("aria-pressed",index === runB);
+  });
   const a = DATA.runs[runA], b = DATA.runs[runB];
   normalizedA=normalize(a.matrix); normalizedB=normalize(b.matrix);
   $("stats").replaceChildren();
@@ -487,8 +622,8 @@ function resizeGraph() {
   if (!nodes.length) resetNodes();
   else arrangeGroups();
 }
-$("run-a").onchange = event => { runA=Number(event.target.value); update(); };
-$("run-b").onchange = event => { runB=Number(event.target.value); update(); };
+$("run-a").onchange = event => selectRun("a",Number(event.target.value));
+$("run-b").onchange = event => selectRun("b",Number(event.target.value));
 $("normal-mode").onclick = () => { difference=false; update(); };
 $("difference-mode").onclick = () => { difference=true; update(); };
 $("category").onchange = event => selectClass(Number(event.target.value),null);

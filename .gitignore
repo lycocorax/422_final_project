@@ -6,4 +6,3 @@ runs
 *.bundle
 /project_guidelines*.pdf
 logs/
-results/

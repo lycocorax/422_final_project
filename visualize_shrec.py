@@ -6,6 +6,7 @@ Without it, galleries show class examples and do not identify individual errors.
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +41,27 @@ def checkpoint_predictions(run, cache, split, device, cpu_threads):
     return rows, predictions
 
 
+def reported_timings(path):
+    """Read timing values from the published ablation table, when supplied."""
+    if path is None:
+        return {}
+    timings = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        cells = line.removesuffix(chr(92) * 2).split("&")
+        name = cells[0].strip()
+        if len(cells) != 12 or not re.fullmatch(r"[a-z0-9-]+", name):
+            continue
+        fit, prep, total, cpu_prep, cpu_predict, cpu_p50, cpu_p95 = map(float, cells[5:])
+        timings[name] = {
+            "fit_seconds": fit, "prep_seconds": prep, "total_seconds": total,
+            "cpu_prep_ms": cpu_prep, "cpu_predict_ms": cpu_predict,
+            "cpu_p50_ms": cpu_p50, "cpu_p95_ms": cpu_p95,
+        }
+    if not timings:
+        raise ValueError(f"No timing rows found in {path}")
+    return timings
+
+
 def build_payload(args):
     manifest = json.loads((args.cache / "manifest.json").read_text(encoding="utf-8"))
     if manifest["failures"]:
@@ -47,12 +69,17 @@ def build_payload(args):
     candidates = sorted(args.runs.rglob("metrics.json"))
     if not candidates:
         raise ValueError(f"No completed runs found under {args.runs}")
+    timings = reported_timings(args.timing_table)
     models, common_rows, common_seed = [], None, None
     for path in candidates:
         metrics = json.loads(path.read_text(encoding="utf-8"))
         if metrics["classes"] != manifest["classes"]:
             raise ValueError(f"Class names/order differ in {path}")
         config = metrics["config"]
+        evaluation = path.parent / f"eval-{args.cache.name}.json"
+        test_scores = metrics.get("test")
+        if evaluation.exists():
+            test_scores = json.loads(evaluation.read_text(encoding="utf-8"))["test"]
         if args.split == "validation":
             seed = config.get("split_seed", 42)
             if common_seed is not None and common_seed != seed:
@@ -62,14 +89,8 @@ def build_payload(args):
             scores = metrics["validation"]
         else:
             rows = [r for r in manifest["records"] if r["split"] == "test"]
-            evaluation = path.parent / f"eval-{args.cache.name}.json"
-            if evaluation.exists():
-                scores = json.loads(evaluation.read_text(encoding="utf-8"))["test"]
-            elif "test" in metrics:
-                scores = metrics["test"]
-            elif args.predict:
-                scores = None
-            else:
+            scores = test_scores
+            if scores is None and not args.predict:
                 raise ValueError(f"No test results in {path.parent}. Use --predict after configuration selection.")
         ids = [r["mesh"] for r in rows]
         if common_rows is not None and ids != [r["mesh"] for r in common_rows]:
@@ -93,12 +114,19 @@ def build_payload(args):
         support = np.bincount([r["label"] for r in rows], minlength=len(manifest["classes"]))
         if not np.array_equal(matrix.sum(1), support):
             raise ValueError(f"Confusion support differs from cache split in {path}")
+        accuracy = float(matrix.trace() / matrix.sum())
+        fit_seconds = metrics.get("fit_wall_seconds")
+        reported = timings.get(f"{config['model']}-{config['input']}")
+        if reported is not None and (fit_seconds is None or abs(reported["fit_seconds"] - fit_seconds) > .005):
+            reported = None
         models.append({
             "name": path.parent.name, "model": config["model"], "input": config["input"],
             "seed": config["seed"], "k": config.get("k"), "matrix": matrix.tolist(),
             "predictions": predictions, "parameters": metrics.get("parameters"),
-            "fit_seconds": metrics.get("fit_wall_seconds"),
-            "accuracy": float(matrix.trace() / matrix.sum()),
+            "fit_seconds": fit_seconds, "training_seconds": metrics.get("training_seconds"),
+            "validation_accuracy": metrics["validation"]["accuracy"],
+            "test_accuracy": accuracy if args.split == "test" else (test_scores or {}).get("accuracy"),
+            "reported_timing": reported, "accuracy": accuracy,
         })
     raw = np.load(args.cache / "arrays" / "raw.npy", mmap_mode="r")
     objects = []
@@ -128,6 +156,7 @@ if __name__ == "__main__":
     parser.add_argument("--runs", type=Path, default=Path("runs/shrec-e200-ablation"))
     parser.add_argument("--out", type=Path, default=Path("results/shrec-viewer.html"))
     parser.add_argument("--split", choices=["validation", "test"], default="validation")
+    parser.add_argument("--timing-table", type=Path, help="include published timing from the SHREC ablation LaTeX table")
     parser.add_argument("--predict", action="store_true", help="attach per-object checkpoint predictions")
     parser.add_argument("--device", choices=["cpu", "cuda", "mps", "auto"], default="cpu")
     parser.add_argument("--cpu-threads", type=int, default=2)
