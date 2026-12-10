@@ -105,6 +105,15 @@ assert.strictEqual(document.getElementById("gallery-title").textContent, "a \u21
 evaluate("normalizedA=[[.2,.8,0],[.4,.6,0],[0,0,1]]; updateEdges()");
 assert.strictEqual(evaluate("graphEdges.length"), 1);
 assert.ok(Math.abs(evaluate("graphEdges[0].weight")-.6) < 1e-10);
+assert.strictEqual(evaluate("componentOf[0] === componentOf[1] && componentOf[0] !== componentOf[2]"), true);
+evaluate("for (let step=0; step<300; step++) animate()");
+assert.strictEqual(evaluate(`
+  Math.hypot(nodes[0].x-nodes[1].x,nodes[0].y-nodes[1].y) <
+  Math.min(
+    Math.hypot(nodes[0].x-nodes[2].x,nodes[0].y-nodes[2].y),
+    Math.hypot(nodes[1].x-nodes[2].x,nodes[1].y-nodes[2].y)
+  )
+`), true, "connected nodes must settle closer together than the disconnected category");
 const cloud = new Element("canvas");
 context.cloud = cloud;
 evaluate("pointCloud(cloud,[[1,0,0]])");

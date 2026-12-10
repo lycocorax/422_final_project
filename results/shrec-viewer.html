@@ -89,7 +89,7 @@ label { font-size:12px; font-weight:600; display:block; }
       </div>
       <canvas id="graph" tabindex="0" aria-label="Undirected confusion similarity graph. Drag nodes to move them. Click nodes or edges to inspect shapes."></canvas>
       <p id="edge-info" role="status"></p>
-      <p class="muted">Connected categories were confused in either direction. Mutual confusion is the average of the two class-normalized error rates. More confusion gives a thicker line and a shorter target distance. Node color shows class accuracy. Layout distances also reflect neighboring edges and repulsion.</p>
+      <p class="muted">Connected categories were confused in either direction. Mutual confusion is the average of the two class-normalized error rates. Stronger confusion gives thicker lines and shorter target distances. Disconnected groups have separate layout centers; unconnected categories repel more strongly. Groups follow the currently visible edges. Node color shows class accuracy.</p>
     </section>
   </div>
   <section class="panel gallery-section">
@@ -121,6 +121,7 @@ let normalizedA, normalizedB, graphEdges = [], matrixGeometry;
 let moving = true, draggedNode = null, dragStart = null, dragMoved = false;
 const graph = $("graph");
 let nodes = [], graphWidth = 600, graphHeight = 500;
+let neighbors = [], componentOf = [], groupCenters = [];
 const percent = value => (value * 100).toFixed(1) + "%";
 const text = (parent, tag, value, className) => {
   const element = document.createElement(tag);
@@ -236,6 +237,47 @@ function resetNodes() {
     return {x:graphWidth / 2 + Math.cos(angle) * graphWidth * 0.34,
       y:graphHeight / 2 + Math.sin(angle) * graphHeight * 0.34, vx:0, vy:0, fixed:false};
   });
+  if (graphEdges.length || normalizedA) arrangeGroups();
+}
+function arrangeGroups() {
+  neighbors = Array.from({length:count}, () => new Set());
+  graphEdges.forEach(({source,target}) => {
+    neighbors[source].add(target); neighbors[target].add(source);
+  });
+  componentOf = Array(count).fill(-1);
+  const groups = [];
+  for (let start=0; start<count; start++) {
+    if (componentOf[start] !== -1) continue;
+    const group = [start], id = groups.length;
+    componentOf[start] = id;
+    for (let index=0; index<group.length; index++) {
+      neighbors[group[index]].forEach(other => {
+        if (componentOf[other] === -1) {
+          componentOf[other]=id; group.push(other);
+        }
+      });
+    }
+    groups.push(group);
+  }
+  const columns = Math.max(1,Math.ceil(Math.sqrt(groups.length*graphWidth/graphHeight)));
+  const rows = Math.ceil(groups.length/columns);
+  const cellWidth = graphWidth/columns, cellHeight = graphHeight/rows;
+  groupCenters = groups.map((group,index) => ({
+    x:(index%columns+.5)*cellWidth,
+    y:(Math.floor(index/columns)+.5)*cellHeight,
+    radius:Math.min(cellWidth,cellHeight)*.32,
+  }));
+  groups.forEach((group,index) => {
+    const center=groupCenters[index];
+    group.forEach((member,position) => {
+      const angle=2*Math.PI*position/group.length;
+      const radius=group.length===1 ? 0 : center.radius*.65;
+      Object.assign(nodes[member],{
+        x:center.x+Math.cos(angle)*radius, y:center.y+Math.sin(angle)*radius,
+        vx:0,vy:0,fixed:false,
+      });
+    });
+  });
 }
 function updateEdges() {
   const minimum = Number($("threshold").value) / 100;
@@ -247,6 +289,7 @@ function updateEdges() {
   graphEdges.sort((a,b) => b.weight - a.weight || a.source - b.source || a.target - b.target);
   const available = graphEdges.length;
   graphEdges = graphEdges.slice(0, Number($("edge-limit").value));
+  arrangeGroups();
   $("edge-info").textContent = graphEdges.length + " of " + available + " qualifying edges shown. Graph uses run A.";
 }
 function drawGraph() {
@@ -275,26 +318,31 @@ function drawGraph() {
 function edgeTargetLength(weight) {
   return 210 - 155 * Math.sqrt(weight);
 }
-function edgeSpring(a, b, weight) {
+function edgeSpring(a, b, weight, maxLength=Infinity) {
   const dx = b.x-a.x, dy = b.y-a.y;
   const distance = Math.max(1,Math.hypot(dx,dy));
-  const force = (distance-edgeTargetLength(weight)) * (.008 + .02*weight) / distance;
+  const target=Math.min(edgeTargetLength(weight),maxLength*(1-.5*Math.sqrt(weight)));
+  const force = (distance-target) * (.025 + .04*weight) / distance;
   return [dx*force,dy*force];
 }
 function animate() {
   if (moving && nodes.length) {
     nodes.forEach((node, i) => {
       if (node.fixed || i === draggedNode) return;
-      let fx = (graphWidth / 2 - node.x) * .001, fy = (graphHeight / 2 - node.y) * .001;
+      const center=groupCenters[componentOf[i]];
+      let fx = (center.x-node.x)*.025, fy = (center.y-node.y)*.025;
       nodes.forEach((other, j) => {
         if (i === j) return;
         const dx = node.x - other.x, dy = node.y - other.y, d2 = Math.max(80,dx*dx+dy*dy);
-        fx += dx * 70 / d2; fy += dy * 70 / d2;
+        const connected=neighbors[i].has(j);
+        const sameGroup=componentOf[i]===componentOf[j];
+        const strength=connected ? 8 : sameGroup ? 45 : 160;
+        fx += dx * strength / d2; fy += dy * strength / d2;
       });
       graphEdges.forEach(edge => {
         if (edge.source !== i && edge.target !== i) return;
         const other = nodes[edge.source === i ? edge.target : edge.source];
-        const [springX,springY] = edgeSpring(node,other,edge.weight);
+        const [springX,springY] = edgeSpring(node,other,edge.weight,center.radius*1.5);
         fx += springX; fy += springY;
       });
       node.vx = (node.vx + fx) * .75; node.vy = (node.vy + fy) * .75;
@@ -434,11 +482,10 @@ function update() {
   updateEdges(); selectClass(selectedClass,selectedPrediction);
 }
 function resizeGraph() {
-  const oldWidth=graphWidth;
   graphWidth=graph.clientWidth; graphHeight=500;
   canvasContext(graph,graphWidth,graphHeight);
   if (!nodes.length) resetNodes();
-  else nodes.forEach(node => { node.x *= graphWidth/oldWidth; });
+  else arrangeGroups();
 }
 $("run-a").onchange = event => { runA=Number(event.target.value); update(); };
 $("run-b").onchange = event => { runB=Number(event.target.value); update(); };
