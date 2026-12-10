@@ -28,7 +28,7 @@ VECTOR_FEATURES = {
     "dna": ["shape_dna"], "heat": ["heat_trace"], "hks": ["hks"], "energy": ["band_energy"],
     "invariant": ["shape_dna", "heat_trace", "hks", "band_energy"],
 }
-VECTOR_INPUTS = {"coeff", "coeff-dna", "all", "utonia", *VECTOR_FEATURES}
+VECTOR_INPUTS = {"coeff", "coeff-dna", "coeff-dna-hks-energy", "all", "utonia", *VECTOR_FEATURES}
 COMPATIBLE = {
     **{name: POINT_INPUTS for name in models.POINT_MODELS},
     "mlp": VECTOR_INPUTS, "linear": VECTOR_INPUTS, "tokens": {"tokens"}, "diffusionnet": {"diffusion"},
@@ -66,6 +66,8 @@ def read_input(sample, name, k, points):
         log_eigenvalues = np.zeros_like(eigenvalues)
         np.log(np.maximum(eigenvalues, 1e-12), out=log_eigenvalues, where=eigenvalues > 0)
         return np.concatenate([sample["coeff"][:k].ravel(), log_eigenvalues])
+    if name == "coeff-dna-hks-energy":
+        return np.concatenate([read_input(sample, "coeff-dna", k, points), sample["hks"], sample["band_energy"]])
     if name == "all":
         return np.concatenate([sample["coeff"][:k].ravel(), read_input(sample, "invariant", k, points)])
     if name == "tokens":
@@ -209,7 +211,7 @@ def check_args(args, manifest):
     spectral_input = args.input not in {"raw", "utonia", "diffusion"}
     if spectral_input and args.k not in manifest["k"]:
         raise ValueError(f"choose --k from cache values {manifest['k']}")
-    needs_features = args.input in VECTOR_FEATURES or args.input == "all"
+    needs_features = args.input in VECTOR_FEATURES or args.input in {"all", "coeff-dna-hks-energy"}
     if needs_features and manifest.get("laplacian", "graph") not in ("cotan", "robust", "points"):
         raise ValueError("invariant features need a cache prepared with a geometric Laplacian")
     if args.points is None:

@@ -90,7 +90,7 @@ def end_to_end_latency(model, args, manifest, rows, device, count):
             ops = point_operators(x, metadata["k"])
             ops["evecs"] = ops["evecs"].astype(np.float16)
             return {name: value.unsqueeze(0) for name, value in train.diffusion_input({"x": x, **ops}).items()}
-    elif args.input in {"coeff", "coeff-dna"} and manifest["laplacian"] in {"points", "points-graph"}:
+    elif args.input in {"coeff", "coeff-dna", "coeff-dna-hks-energy"} and manifest["laplacian"] in {"points", "points-graph"}:
         import spectral
         from prepare import spectrum
 
@@ -100,8 +100,11 @@ def end_to_end_latency(model, args, manifest, rows, device, count):
                 stiffness, mass = spectral.unweighted_like(stiffness), np.ones(len(x))
             else:
                 mass = mass / mass.sum()
-            coeff, _, _, _, eigenvalues, _, _ = spectrum(x, stiffness, mass, args.k, rng, False)
-            features = train.read_input({"coeff": coeff, "eigenvalues": eigenvalues}, args.input, args.k, len(x))
+            needs_summaries = args.input == "coeff-dna-hks-energy"
+            modes = max(manifest["k"]) if needs_summaries else args.k
+            coeff, _, _, _, eigenvalues, _, extra = spectrum(x, stiffness, mass, modes, rng, needs_summaries)
+            sample = {"coeff": coeff, "eigenvalues": eigenvalues, **(extra or {})}
+            features = train.read_input(sample, args.input, args.k, len(x))
             return torch.from_numpy(features.astype(np.float32)).unsqueeze(0)
     else:
         raise ValueError(f"end-to-end timing is unavailable for input {args.input!r} and this operator")

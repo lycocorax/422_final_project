@@ -31,6 +31,7 @@ Use the first `k` positive Laplacian modes. Each mode contributes three XYZ proj
 | --- | --- |
 | `coeff` | Signed XYZ projections onto the retained modes. |
 | `coeff-dna` | The same projections plus one log eigenvalue per mode. Missing modes are zero-padded. |
+| `coeff-dna-hks-energy` | `coeff-dna` plus pooled HKS and band energy. Uses the cached geometric summaries. |
 | `dna` | ShapeDNA, the sorted log eigenvalues alone. |
 | `heat` | Log heat trace at several diffusion times, summarizing decay over the spectrum. |
 | `hks` | Per-point heat kernel signatures summarized by their weighted mean, standard deviation and max at each diffusion time. |
@@ -40,13 +41,41 @@ Use the first `k` positive Laplacian modes. Each mode contributes three XYZ proj
 
 ## Experiment checklist
 
+Include `coeff-dna-hks-energy` as the third MLP variant, using the same split, training seeds and budget as `coeff` and `coeff-dna`. This tests adding HKS and energy together. The existing `all` input additionally includes heat trace. With the default 16 heat times and 16 energy bands, the new input has `4k + 64` values, or 96 at `k = 8`.
+
+The team reports that `k = 8` performed best in its sweep. Use it as the leading candidate and include it in the augmented-input comparison. Record the winning input variant, validation metric, split seed, training budget and artifact path before treating it as the selected configuration. The augmented input still needs validation because adding summaries may change the preferred mode count. If the existing cache omits 8 from `manifest.json`'s mode list, prepare a fresh cache that includes `--k 8 16 32 64` before running these commands.
+
+```sh
+python train.py --cache data/mn40-points --out runs/main-coeff-dna-hks-energy-k8-s42 --model mlp --input coeff-dna-hks-energy --k 8 --epochs 100 --seed 42 --split-seed 42 --device cuda
+```
+
+An existing geometric point-cloud cache already has HKS and energy, so it can be reused. These summaries use the largest mode budget in that cache. A sweep of `--k` on a shared cache varies the coefficient and DNA prefixes while holding the cached summaries fixed. State that budget in the report. To vary every component's mode budget together, prepare a separate cache with a single `--k` value per budget. End-to-end timing for the new input recomputes the summaries at the cache's largest budget to match training.
+
 - [ ] **ModelNet40 accuracy.** Share object IDs, point samples, split seed, and training precision. Start with augmentation off for all routes. Select configurations on validation and evaluate finalists on the official test set. Report overall and mean per-class accuracy, plus mean and standard deviation across training seeds where available. Label Utonia as pretrained and frozen, and record checkpoint provenance and any known data overlap.
 - [ ] **Mode sweep.** Sweep `k = 16, 32, 64` on validation for both MLP inputs, then compare finalists on test. Use separate DiffusionNet operator caches if sweeping its mode count, since it reads the count from its operator cache. Compare `dna`, `hks`, `invariant` and `all` as secondary diagnostics if time permits. The cached heat, HKS and energy summaries depend on the largest mode count used during cache preparation, so rebuild those summaries per budget for a true mode sweep on them.
 - [ ] **Shape cues.** Plot accuracy against `k` for both MLP inputs. Compare per-class changes and confusion matrices. Show paired raw and low-pass reconstructions for representative classes where the models differ, and use those examples to form hypotheses about coarse shape and fine details.
 - [ ] **Mesh versus connectivity.** On shared clean SHREC11 meshes, compare `--laplacian cotan` with `--laplacian graph` using the same vertices, faces, splits, `k` and MLP architecture. Start with `coeff` on both; `coeff-dna` also works on both. Disclose the different mass and normalization conventions. For a ModelNet40 point-cloud comparison, compare `points` with `points-graph` on identical XYZ samples. Those are two separate comparisons.
 - [ ] **Optional extensions.** Try the point transformer or learning a cotangent operator from point clouds after the core benchmark is complete.
 
-## Timing protocol
+## Secondary benchmark on SHREC11
+
+Use the 600-shape, 30-class SHREC11 nonrigid subset for a separate classification experiment. Arrange OFF files as `data/shrec11/<class>/{train,test}/*.off`, with a recorded fixed 10/10 object split per class. The trainer reserves one of the ten training objects per class for validation, giving 270 training, 30 validation and 300 test objects. Models must be trained anew for these 30 labels. The raw archive needs conversion into this directory layout before preparation.
+
+Start with a shared point-cloud cache and the same four pipelines. Include a `--model mlp --input invariant` control when assessing rotation stability. Signed XYZ coefficients retain pose dependence, even when concatenated with invariant features. DiffusionNet currently receives XYZ, so rotation invariance is also an empirical question for it.
+
+```sh
+python prepare.py --root data/shrec11 --out data/shrec11-points --laplacian points --points 1024 --k 8 16 32 64 --workers 4
+python utonia_features.py --cache data/shrec11-points --device cuda
+python diffusion_ops.py --cache data/shrec11-points --workers 4
+```
+
+Repeat the ModelNet40 training commands with this cache and fresh SHREC11 output names. Select mode counts on SHREC11 validation independently of ModelNet40. With only one validation object per class, report split sensitivity if compute permits.
+
+SHREC11 tests nonrigid pose variation. To measure rigid rotation robustness directly, evaluate each fixed checkpoint on the same held-out objects before and after several seeded SO(3) rotations. Rotate sampled points and normals together, keep point indices fixed, and rebuild spectral inputs or embeddings from the rotated data. Report accuracy drop and prediction agreement. The existing `prepare.py --perturb rotate` rotates meshes before sampling, so point samples can change too. A strictly paired point-rotation cache utility remains to be implemented.
+
+For a separate mesh operator study, prepare `cotan` and `graph` caches from the same clean mesh split and compare the MLP inputs at matched budgets. Keep this mesh-input experiment labeled separately from the point-cloud benchmark.
+
+## Timing measurements
 
 - [ ] **Training cost.** Record preprocessing, fit wall time, and total as separate columns. For PointNet, count only its required input preparation. For Utonia, include normals and frozen feature extraction plus head fitting. For DiffusionNet, include building its operators and eigendecomposition plus fitting. For the spectral MLP, include Laplacian construction, eigendecomposition, and feature assembly plus fitting. Report representative from-scratch totals and label any cache reuse. The shared preparation cache also computes extra features and reconstructions, so its whole wall time is a pipeline cost and can overstate what a particular model needs. Use the same input boundary and split scope for all rows. If preparation includes the held-out split, label that cost separately from training-split preparation.
 - [ ] **Inference latency.** Run `evaluate.py --latency --end-to-end` on selected runs. It times batch-one prediction from sampled XYZ in host memory, including required operators or feature extraction, device transfer, and prediction. Utonia's input also includes precomputed normals. The benchmark excludes sampling, normal generation, disk I/O, and weight loading. It records median and p95 across the same seeded sample of objects. Use one GPU with the other idle.
