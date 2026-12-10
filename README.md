@@ -59,6 +59,20 @@ An existing geometric point-cloud cache already has HKS and energy, so it can be
 
 ## Secondary benchmark on SHREC11
 
+After extracting the original numbered OFF meshes and downloading the category file, organize them once. This copies the source files, uses a fixed seed-0 10/10 split per class, and saves `split.json`. Choose a fresh output directory.
+
+```sh
+python organize_shrec.py --raw data/shrec11-raw --categories data/shrec11-download/categories.txt --out data/shrec11 --seed 0
+```
+
+Add a 200-epoch `invariant` MLP run to the SHREC comparison. This concatenates log eigenvalues (DNA), log heat trace, pooled HKS and band energy. The squared coefficient energies retain geometric information while removing dependence on XYZ-axis orientation. Numerical basis ambiguity and discretization can still affect the features, so measure rotation stability empirically.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 python train.py --cache data/shrec11-points --out runs/shrec-e200-invariant-k8-s42 --model mlp --input invariant --k 8 --epochs 200 --seed 42 --split-seed 42 --device cuda
+```
+
+In this command, `k = 8` selects the DNA prefix. Heat trace, HKS and band energy retain the mode budget used to prepare the cache, typically 64 for the commands below. Record both budgets. Cached validation and test evaluation support this input. The `--end-to-end` inference timer supports `invariant` for point-cloud geometric caches and recomputes the summaries at the cache mode budget.
+
 Use the 600-shape, 30-class SHREC11 nonrigid subset for a separate classification experiment. Arrange OFF files as `data/shrec11/<class>/{train,test}/*.off`, with a recorded fixed 10/10 object split per class. The trainer reserves one of the ten training objects per class for validation, giving 270 training, 30 validation and 300 test objects. Models must be trained anew for these 30 labels. The raw archive needs conversion into this directory layout before preparation.
 
 Start with a shared point-cloud cache and the same four pipelines. Include a `--model mlp --input invariant` control when assessing rotation stability. Signed XYZ coefficients retain pose dependence, even when concatenated with invariant features. DiffusionNet currently receives XYZ, so rotation invariance is also an empirical question for it.
@@ -76,6 +90,8 @@ SHREC11 tests nonrigid pose variation. To measure rigid rotation robustness dire
 For a separate mesh operator study, prepare `cotan` and `graph` caches from the same clean mesh split and compare the MLP inputs at matched budgets. Keep this mesh-input experiment labeled separately from the point-cloud benchmark.
 
 ## Timing measurements
+
+`evaluate.py --end-to-end` records both batch-one inference measurements on the same sampled objects. In the evaluation JSON, `end_to_end_latency.median_seconds` and `p95_seconds` include online preprocessing, device transfer and prediction. `end_to_end_latency.without_preprocessing` records forward execution and class prediction on prepared device inputs. The `preprocessing` and `transfer` fields record those components separately. The older `latency.forward_seconds_batch1` and `forward_seconds_batch32` remain available as repeated forward-only measurements on a cached batch. Component medians need not sum to the total median.
 
 - [ ] **Training cost.** Record preprocessing, fit wall time, and total as separate columns. For PointNet, count only its required input preparation. For Utonia, include normals and frozen feature extraction plus head fitting. For DiffusionNet, include building its operators and eigendecomposition plus fitting. For the spectral MLP, include Laplacian construction, eigendecomposition, and feature assembly plus fitting. Report representative from-scratch totals and label any cache reuse. The shared preparation cache also computes extra features and reconstructions, so its whole wall time is a pipeline cost and can overstate what a particular model needs. Use the same input boundary and split scope for all rows. If preparation includes the held-out split, label that cost separately from training-split preparation.
 - [ ] **Inference latency.** Run `evaluate.py --latency --end-to-end` on selected runs. It times batch-one prediction from sampled XYZ in host memory, including required operators or feature extraction, device transfer, and prediction. Utonia's input also includes precomputed normals. The benchmark excludes sampling, normal generation, disk I/O, and weight loading. It records median and p95 across the same seeded sample of objects. Use one GPU with the other idle.

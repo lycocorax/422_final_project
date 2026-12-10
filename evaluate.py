@@ -90,7 +90,7 @@ def end_to_end_latency(model, args, manifest, rows, device, count):
             ops = point_operators(x, metadata["k"])
             ops["evecs"] = ops["evecs"].astype(np.float16)
             return {name: value.unsqueeze(0) for name, value in train.diffusion_input({"x": x, **ops}).items()}
-    elif args.input in {"coeff", "coeff-dna", "coeff-dna-hks-energy"} and manifest["laplacian"] in {"points", "points-graph"}:
+    elif args.input in {"coeff", "coeff-dna", "coeff-dna-hks-energy", "invariant"} and manifest["laplacian"] in {"points", "points-graph"}:
         import spectral
         from prepare import spectrum
 
@@ -100,7 +100,7 @@ def end_to_end_latency(model, args, manifest, rows, device, count):
                 stiffness, mass = spectral.unweighted_like(stiffness), np.ones(len(x))
             else:
                 mass = mass / mass.sum()
-            needs_summaries = args.input == "coeff-dna-hks-energy"
+            needs_summaries = args.input in {"coeff-dna-hks-energy", "invariant"}
             modes = max(manifest["k"]) if needs_summaries else args.k
             coeff, _, _, _, eigenvalues, _, extra = spectrum(x, stiffness, mass, modes, rng, needs_summaries)
             sample = {"coeff": coeff, "eigenvalues": eigenvalues, **(extra or {})}
@@ -115,17 +115,40 @@ def end_to_end_latency(model, args, manifest, rows, device, count):
 
     for x, normal in zip(points[:3], normals[:3]):
         predict(x, normal)
-    times = []
+    times, preprocessing_times, transfer_times, prepared_times = [], [], [], []
     for x, normal in zip(points, normals):
         train.synchronize(device)
         start = time.perf_counter()
-        predict(x, normal)
+        prepared = prepare_input(x, normal)
         train.synchronize(device)
-        times.append(time.perf_counter() - start)
+        prepared_at = time.perf_counter()
+        inputs = train.to_device(prepared, device)
+        train.synchronize(device)
+        transferred_at = time.perf_counter()
+        model(inputs).argmax(dim=1).item()
+        train.synchronize(device)
+        finished_at = time.perf_counter()
+        preprocessing_times.append(prepared_at - start)
+        transfer_times.append(transferred_at - prepared_at)
+        prepared_times.append(finished_at - transferred_at)
+        times.append(finished_at - start)
     return {
         "samples": len(times), "batch_size": 1,
         "input_boundary": "host XYZ and precomputed normals for Utonia" if args.input == "utonia" else "host XYZ",
         "median_seconds": float(np.median(times)), "p95_seconds": float(np.percentile(times, 95)),
+        "without_preprocessing": {
+            "input_boundary": "prepared inputs on device; forward pass and class prediction",
+            "median_seconds": float(np.median(prepared_times)),
+            "p95_seconds": float(np.percentile(prepared_times, 95)),
+        },
+        "preprocessing": {
+            "median_seconds": float(np.median(preprocessing_times)),
+            "p95_seconds": float(np.percentile(preprocessing_times, 95)),
+        },
+        "transfer": {
+            "median_seconds": float(np.median(transfer_times)),
+            "p95_seconds": float(np.percentile(transfer_times, 95)),
+        },
     }
 
 
@@ -137,7 +160,7 @@ def main(cli):
         loader = train.make_loader(data, args, device)
         result = {"cache": str(cli.cache), "perturb": manifest.get("perturb", "none"),
                   "points": manifest["points"], cli.split: train.evaluate(model, loader, device, len(metrics["classes"]))}
-        if cli.latency:
+        if cli.latency or cli.end_to_end:
             prep = {key: float(np.median([r[key] for r in manifest["records"]]))
                     for key in ("load_seconds", "sample_seconds", "spectral_seconds")}
             result["latency"] = {
@@ -147,6 +170,11 @@ def main(cli):
             }
         if cli.end_to_end:
             result["end_to_end_latency"] = end_to_end_latency(model, args, manifest, rows, device, cli.inference_samples)
+            timing = result["end_to_end_latency"]
+            print(f"{run.name}: inference median "
+                  f"{timing['without_preprocessing']['median_seconds'] * 1000:.3f} ms prepared, "
+                  f"{timing['median_seconds'] * 1000:.3f} ms including preprocessing and transfer",
+                  flush=True)
         name = cli.name or Path(cli.cache).name + ("-validation" if cli.split == "validation" else "")
         (run / f"eval-{name}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         print(f"{run.name:40s} {name:24s} accuracy {result[cli.split]['accuracy']:.4f}", flush=True)
