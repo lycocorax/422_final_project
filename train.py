@@ -230,8 +230,8 @@ def check_args(args, manifest):
             raise ValueError(f"choose --k from cache values {manifest['k']}")
     needs_features = (args.input in VECTOR_FEATURES or args.input in {"all", "coeff-dna-hks-energy"}
                       or any(group != "coeff" for group in ABLATION_FEATURES.get(args.input, ())))
-    if needs_features and manifest.get("laplacian", "graph") not in ("cotan", "robust", "points"):
-        raise ValueError("invariant features need a cache prepared with a geometric Laplacian")
+    if needs_features and manifest.get("laplacian", "graph") not in ("cotan", "robust", "points", "points-graph"):
+        raise ValueError("invariant features need a geometric or unweighted point-cloud Laplacian cache")
     if args.points is None:
         args.points = manifest["points"]
     if not 1 <= args.points <= manifest["points"]:

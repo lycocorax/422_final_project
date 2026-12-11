@@ -158,6 +158,40 @@ def point_cloud_laplacian(P):
     return sp.csc_matrix(C), np.asarray(M.diagonal()).ravel()
 
 
+def point_sweep_features(points, mode_counts, groups, rng, solve_budget):
+    """Build the weighted mode-sweep inputs from one fixed-budget eigensolve."""
+    stiffness, mass = point_cloud_laplacian(points)
+    mass = mass / mass.sum()
+    ncomp, labels = connected_components(stiffness != 0, directed=False)
+    values, vectors = eigenpairs(stiffness, mass, solve_budget + ncomp, rng)
+    features = {"eigenvalues": values[ncomp:].astype(np.float32)}
+    if "coeff" in groups:
+        area = np.bincount(labels, weights=mass)
+        offsets = np.stack([np.bincount(labels, weights=mass * col) for col in points.T], axis=1)
+        centered = points - (offsets / area[:, None])[labels]
+        coeff = spectral_coeffs(centered, mass, vectors[:, ncomp:])
+        pivot = np.argmax(np.abs(coeff), axis=1)
+        signs = np.where(coeff[np.arange(len(coeff)), pivot] < 0, -1, 1)
+        features["coeff"] = (coeff * signs[:, None] / np.sqrt(mass.sum())).astype(np.float32)
+    by_mode = {}
+    for k in mode_counts:
+        lam = values[:k + ncomp]
+        sample = {name: field[:k] for name, field in features.items()}
+        if "dna" in groups:
+            sample["shape_dna"] = np.log(np.maximum(lam[ncomp:], 1e-12)).astype(np.float32)
+        if "heat" in groups or "hks" in groups:
+            times = weyl_times(k)
+            if "heat" in groups:
+                sample["heat_trace"] = np.log(heat_trace(lam, times)).astype(np.float32)
+            if "hks" in groups:
+                h = np.log(np.maximum(hks(lam, vectors[:, :k + ncomp], times), 1e-30))
+                mean = mass @ h
+                std = np.sqrt(np.maximum(mass @ (h * h) - mean**2, 0))
+                sample["hks"] = np.concatenate((mean, std, h.max(0))).astype(np.float32)
+        by_mode[k] = sample
+    return by_mode
+
+
 def unweighted_like(C):
     """Connectivity-only Laplacian D - A with the off-diagonal sparsity pattern of C."""
     A = C.tocoo()

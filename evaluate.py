@@ -90,6 +90,14 @@ def end_to_end_latency(model, args, manifest, rows, device, count):
             ops = point_operators(x, metadata["k"])
             ops["evecs"] = ops["evecs"].astype(np.float16)
             return {name: value.unsqueeze(0) for name, value in train.diffusion_input({"x": x, **ops}).items()}
+    elif "solve_budget" in manifest and args.input in train.ABLATION_FEATURES:
+        from spectral import point_sweep_features
+
+        def prepare_input(x, normal):
+            sample = point_sweep_features(
+                x, (args.k,), train.ABLATION_FEATURES[args.input], rng, manifest["solve_budget"],
+            )[args.k]
+            return torch.from_numpy(train.read_input(sample, args.input, args.k, len(x))).unsqueeze(0)
     elif args.input in ({"coeff", "coeff-dna", "coeff-dna-hks-energy", "invariant", "all"}
                        | set(train.ABLATION_FEATURES)) and manifest["laplacian"] in {"points", "points-graph"}:
         import spectral
@@ -107,6 +115,10 @@ def end_to_end_latency(model, args, manifest, rows, device, count):
             modes = max(manifest["k"]) if needs_summaries else args.k
             coeff, _, _, _, eigenvalues, _, extra = spectrum(x, stiffness, mass, modes, rng, needs_summaries)
             sample = {"coeff": coeff, "eigenvalues": eigenvalues, **(extra or {})}
+            if args.input == "dna" and "shape_dna" not in sample:
+                dna = np.zeros_like(eigenvalues)
+                np.log(np.maximum(eigenvalues, 1e-12), out=dna, where=eigenvalues > 0)
+                sample["shape_dna"] = dna
             features = train.read_input(sample, args.input, args.k, len(x))
             return torch.from_numpy(features.astype(np.float32)).unsqueeze(0)
     else:
@@ -157,20 +169,27 @@ def end_to_end_latency(model, args, manifest, rows, device, count):
 
 def main(cli):
     device = train.pick_device(cli.device)
+    if cli.cpu_threads is not None:
+        torch.set_num_threads(cli.cpu_threads)
     for run in cli.run:
         args, metrics, manifest, rows, data, model = load_run(run, cli.cache, device, cli.split)
         args.workers = 4
         loader = train.make_loader(data, args, device)
         result = {"cache": str(cli.cache), "perturb": manifest.get("perturb", "none"),
-                  "points": manifest["points"], cli.split: train.evaluate(model, loader, device, len(metrics["classes"]))}
+                  "points": manifest["points"], "device": str(device),
+                  "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+                  "cpu_threads": torch.get_num_threads(),
+                  cli.split: train.evaluate(model, loader, device, len(metrics["classes"]))}
         if cli.latency or cli.end_to_end:
-            prep = {key: float(np.median([r[key] for r in manifest["records"]]))
-                    for key in ("load_seconds", "sample_seconds", "spectral_seconds")}
             result["latency"] = {
                 "forward_seconds_batch1": latency(model, data, device, 1),
                 "forward_seconds_batch32": latency(model, data, device, 32),
-                "median_preprocess_seconds": prep,
             }
+            if "solve_budget" not in manifest:
+                result["latency"]["median_preprocess_seconds"] = {
+                    key: float(np.median([r[key] for r in manifest["records"]]))
+                    for key in ("load_seconds", "sample_seconds", "spectral_seconds")
+                }
         if cli.end_to_end:
             result["end_to_end_latency"] = end_to_end_latency(model, args, manifest, rows, device, cli.inference_samples)
             timing = result["end_to_end_latency"]
@@ -193,6 +212,7 @@ if __name__ == "__main__":
     parser.add_argument("--end-to-end", action="store_true", help="time batch-one prediction including online preprocessing")
     parser.add_argument("--inference-samples", type=int, default=100)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
+    parser.add_argument("--cpu-threads", type=int, help="set PyTorch's CPU thread count")
     cli = parser.parse_args()
     if cli.inference_samples < 1:
         parser.error("--inference-samples must be positive")

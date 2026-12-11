@@ -1,15 +1,24 @@
-"""Export SHREC confusion matrices and sampled shapes to an offline HTML viewer.
+"""Export shape classification runs and sampled shapes to an offline HTML viewer.
 
 Use --predict to attach checkpoint predictions to individual cached shapes.
 Without it, galleries show class examples and do not identify individual errors.
 """
 
 import argparse
+import base64
 import json
 import re
 from pathlib import Path
 
 import numpy as np
+
+
+def pack_preview(points):
+    """Pack coordinates at the viewer's existing four-decimal display precision."""
+    quantized = np.rint(np.asarray(points, dtype=np.float64) * 10000)
+    if np.any(np.abs(quantized) > np.iinfo(np.int16).max):
+        return {"points": np.round(points, 4).tolist()}
+    return {"points_i16": base64.b64encode(quantized.astype("<i2").tobytes()).decode("ascii")}
 
 
 def validation_rows(manifest, seed):
@@ -66,20 +75,43 @@ def build_payload(args):
     manifest = json.loads((args.cache / "manifest.json").read_text(encoding="utf-8"))
     if manifest["failures"]:
         raise ValueError("Review cache failures before visualizing a partial dataset")
+    additional = getattr(args, "additional_runs", [])
     candidates = sorted(args.runs.rglob("metrics.json"))
+    for root in additional:
+        candidates.extend(sorted(root.rglob("metrics.json")))
     if not candidates:
         raise ValueError(f"No completed runs found under {args.runs}")
     timings = reported_timings(args.timing_table)
     models, common_rows, common_seed = [], None, None
+    manifests = {args.cache.resolve(): manifest}
     for path in candidates:
         metrics = json.loads(path.read_text(encoding="utf-8"))
         if metrics["classes"] != manifest["classes"]:
             raise ValueError(f"Class names/order differ in {path}")
         config = metrics["config"]
-        evaluation = path.parent / f"eval-{args.cache.name}.json"
+        if config["model"] == "mlp" and (
+            "energy" in config["input"].split("-") or config["input"] in {"all", "invariant"}
+        ):
+            continue
+        run_cache = Path(config["cache"]) if additional else args.cache
+        cache_key = run_cache.resolve()
+        if cache_key not in manifests:
+            run_manifest = json.loads((run_cache / "manifest.json").read_text(encoding="utf-8"))
+            keys = ("index", "mesh", "split", "label")
+            for a, b in zip(manifest["records"], run_manifest["records"], strict=True):
+                if any(a[key] != b[key] for key in keys):
+                    raise ValueError(f"Cache rows differ for {path}")
+            manifests[cache_key] = run_manifest
+        run_manifest = manifests[cache_key]
+        evaluation = path.parent / f"eval-{run_cache.name}.json"
         test_scores = metrics.get("test")
         if evaluation.exists():
             test_scores = json.loads(evaluation.read_text(encoding="utf-8"))["test"]
+        heldout = path.parent / "eval-held-out-test.json"
+        if heldout.exists():
+            saved = json.loads(heldout.read_text(encoding="utf-8"))
+            if Path(saved["cache"]).resolve() == run_cache.resolve():
+                test_scores = saved["test"]
         if args.split == "validation":
             seed = config.get("split_seed", 42)
             if common_seed is not None and common_seed != seed:
@@ -99,7 +131,7 @@ def build_payload(args):
         predictions = None
         if args.predict:
             print(f"Predicting {path.parent.name} on {args.device}...", flush=True)
-            predicted_rows, predictions = checkpoint_predictions(path.parent, args.cache, args.split,
+            predicted_rows, predictions = checkpoint_predictions(path.parent, run_cache, args.split,
                                                                   args.device, args.cpu_threads)
             if [r["mesh"] for r in predicted_rows] != ids:
                 raise ValueError("Prediction order differs from gallery order")
@@ -116,25 +148,42 @@ def build_payload(args):
             raise ValueError(f"Confusion support differs from cache split in {path}")
         accuracy = float(matrix.trace() / matrix.sum())
         fit_seconds = metrics.get("fit_wall_seconds")
-        reported = timings.get(f"{config['model']}-{config['input']}")
+        reported = None
+        if run_manifest["laplacian"] != "points-graph":
+            reported = timings.get(f"{config['model']}-{config['input']}")
         if reported is not None and (fit_seconds is None or abs(reported["fit_seconds"] - fit_seconds) > .005):
             reported = None
+        latency_path = path.parent / "eval-validation-cpu-timing.json"
+        if reported is None and latency_path.exists():
+            latency = json.loads(latency_path.read_text(encoding="utf-8"))["end_to_end_latency"]
+            reported = {
+                "cpu_prep_ms": latency["preprocessing"]["median_seconds"] * 1000,
+                "cpu_predict_ms": latency["without_preprocessing"]["median_seconds"] * 1000,
+                "cpu_p50_ms": latency["median_seconds"] * 1000,
+                "cpu_p95_ms": latency["p95_seconds"] * 1000,
+            }
+        if reported is not None and config["model"] == "pointnet":
+            reported = {key: value for key, value in reported.items()
+                        if key not in {"prep_seconds", "total_seconds"}}
         models.append({
             "name": path.parent.name, "model": config["model"], "input": config["input"],
             "seed": config["seed"], "k": config.get("k"), "matrix": matrix.tolist(),
             "predictions": predictions, "parameters": metrics.get("parameters"),
+            "float_inputs": metrics.get("float_inputs"),
             "fit_seconds": fit_seconds, "training_seconds": metrics.get("training_seconds"),
             "validation_accuracy": metrics["validation"]["accuracy"],
             "test_accuracy": accuracy if args.split == "test" else (test_scores or {}).get("accuracy"),
             "reported_timing": reported, "accuracy": accuracy,
+            "laplacian": run_manifest["laplacian"] if config["model"] == "mlp" else None,
         })
+    if not models:
+        raise ValueError("No configurations remain for visualization")
     raw = np.load(args.cache / "arrays" / "raw.npy", mmap_mode="r")
     objects = []
     for row in common_rows:
         points = np.asarray(raw[row["index"]])
         indices = np.linspace(0, len(points) - 1, min(args.points, len(points)), dtype=int)
-        objects.append({"id": row["mesh"], "label": row["label"],
-                        "points": np.round(points[indices], 4).tolist()})
+        objects.append({"id": row["mesh"], "label": row["label"], **pack_preview(points[indices])})
     return {"classes": manifest["classes"], "split": args.split, "split_seed": common_seed,
             "cache": args.cache.name, "runs": models, "objects": objects,
             "point_count": raw.shape[1]}
@@ -154,13 +203,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, default=Path("data/shrec11-ablation-k8"))
     parser.add_argument("--runs", type=Path, default=Path("runs/shrec-e200-ablation"))
-    parser.add_argument("--out", type=Path, default=Path("results/shrec-viewer.html"))
-    parser.add_argument("--split", choices=["validation", "test"], default="validation")
+    parser.add_argument("--additional-runs", type=Path, nargs="+", default=[],
+                        help="add runs evaluated on their own matched caches")
+    parser.add_argument("--out", type=Path, default=Path("results/shrec-test-viewer.html"))
+    parser.add_argument("--split", choices=["validation", "test"], default="test")
     parser.add_argument("--timing-table", type=Path, help="include published timing from the SHREC ablation LaTeX table")
     parser.add_argument("--predict", action="store_true", help="attach per-object checkpoint predictions")
     parser.add_argument("--device", choices=["cpu", "cuda", "mps", "auto"], default="cpu")
     parser.add_argument("--cpu-threads", type=int, default=2)
-    parser.add_argument("--points", type=int, default=512, help="display points per object")
+    parser.add_argument("--points", type=int, default=768, help="display points per object")
     args = parser.parse_args()
     if args.points < 1 or args.cpu_threads < 1:
         parser.error("point count and CPU thread count must be positive")

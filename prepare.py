@@ -170,7 +170,7 @@ def process(task):
             # spectrum of the unit-area surface.
             M = M / M.sum()
         coeff, projection, basis, offsets, lam, ncomp, extra = spectrum(
-            X, C, M, k, rng, args.laplacian in GEOMETRIC,
+            X, C, M, k, rng, args.laplacian in GEOMETRIC or args.laplacian == "points-graph",
         )
         samples.update(coeff=coeff, eigenvalues=lam, **(extra or {}))
         errors = {}

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SHREC · Shape classification explorer</title>
+<title>Shape classification explorer</title>
 <style>
 :root { color-scheme: light; --ink:#192e3b; --muted:#65777f; --line:#dce3e4; --paper:#f4f6f3; --orange:#bd4c27; }
 * { box-sizing:border-box; }
@@ -21,7 +21,7 @@ button:focus-visible,select:focus-visible,canvas:focus-visible { outline:3px sol
 select { width:100%; min-width:0; text-overflow:ellipsis; }
 label { font-size:12px; font-weight:600; display:block; }
 .muted { color:var(--muted); font-size:12px; }
-.controls { display:grid; grid-template-columns:1fr 1fr; gap:18px; background:white; padding:18px; border:1px solid var(--line); border-radius:10px; }
+.controls { display:grid; grid-template-columns:auto 1fr 1fr; gap:18px; background:white; padding:18px; border:1px solid var(--line); border-radius:10px; }
 .results-panel { margin-top:18px; }
 .results-scroll { overflow:auto; max-height:265px; }
 .results { width:100%; border-collapse:separate; border-spacing:0; font-size:12px; font-variant-numeric:tabular-nums; }
@@ -74,6 +74,7 @@ label { font-size:12px; font-weight:600; display:block; }
 </header>
 <main>
   <div class="controls">
+    <label id="mode-count-control">MLP modes (k)<select id="mode-count"></select></label>
     <label>Selected run A<select id="run-a"></select></label>
     <label>Comparison run B<select id="run-b"></select></label>
   </div>
@@ -87,6 +88,7 @@ label { font-size:12px; font-weight:600; display:block; }
             <th rowspan="2" scope="col">Configuration</th>
             <th rowspan="2" scope="col">Compare</th>
             <th colspan="3" scope="colgroup">Accuracy</th>
+            <th scope="col">Representation</th>
             <th colspan="4" scope="colgroup">Training (s)</th>
             <th colspan="4" scope="colgroup">CPU inference (ms per shape)</th>
           </tr>
@@ -139,13 +141,23 @@ label { font-size:12px; font-weight:600; display:block; }
 "use strict";
 const DATA = /*__SHREC_DATA__*/null;
 if (!DATA) {
-  document.body.textContent = "Generate this viewer with visualize_shrec.py and a completed SHREC run directory.";
+  document.body.textContent = "Generate this viewer with visualize_shrec.py and a completed run directory.";
   throw new Error("Viewer data not exported");
 }
 const $ = id => document.getElementById(id);
 const classes = DATA.classes;
 const count = classes.length;
 let runA = 0, runB = Math.min(1, DATA.runs.length - 1), difference = false;
+let bestPairedValidation = -Infinity;
+for (const [i, weighted] of DATA.runs.entries()) {
+  if (weighted.laplacian !== "points" || weighted.validation_accuracy <= bestPairedValidation) continue;
+  const match = DATA.runs.findIndex(run => run.laplacian === "points-graph" &&
+    run.input === weighted.input && run.seed === weighted.seed && run.k === weighted.k);
+  if (match === -1) continue;
+  runA = i;
+  runB = match;
+  bestPairedValidation = weighted.validation_accuracy;
+}
 let selectedClass = 0, selectedPrediction = null, galleryPage = 0;
 let selectedPair = null;
 let normalizedA, normalizedB, graphEdges = [], matrixGeometry;
@@ -173,15 +185,25 @@ function option(select, value, label) {
   item.textContent = label;
   select.append(item);
 }
-DATA.runs.forEach((run, i) => {
-  option($("run-a"), i, run.name);
-  option($("run-b"), i, run.name);
-});
+function runLabel(run) {
+  const baseline = {linear: "Utonia", pointnet: "PointNet", diffusionnet: "DiffusionNet"}[run.model];
+  if (baseline) return baseline;
+  const operator = {points: "weighted", "points-graph": "unweighted"}[run.laplacian];
+  return operator ? "MLP · " + run.input + " (" + operator + ")" : run.name;
+}
+const modeCounts = [...new Set(DATA.runs.filter(run => run.model === "mlp").map(run => run.k))]
+  .filter(Number.isInteger).sort((a,b) => a-b);
+let selectedK = modeCounts[0];
+const modeSelect = $("mode-count");
+$("mode-count-control").hidden = modeCounts.length === 0;
+for (const k of modeCounts) option(modeSelect, k, String(k));
+if (selectedK !== undefined) modeSelect.value = selectedK;
+const visibleRun = run => run.model !== "mlp" || selectedK === undefined || run.k === selectedK;
 classes.forEach((name, i) => option($("category"), i, name));
 $("context").textContent = DATA.cache + " · " + DATA.split + " split · " + DATA.objects.length +
   " objects · " + count + " classes · " + DATA.runs.length + " completed runs";
 $("notes").textContent = "Confusion patterns support hypotheses about shape cues. Inspect individual examples and controlled perturbations before attributing errors to a geometric feature. " +
-  (DATA.split === "validation" ? "Validation is used for model selection. With one object per class, a single error changes that class's accuracy by 100 percentage points." :
+  (DATA.split === "validation" ? "Validation is used for model selection." :
   "These are held-out test results. Freeze configurations before using this split.") +
   " Missing-support rows are shown in gray. Graph edges omit correct predictions.";
 const metricColumns = [
@@ -190,11 +212,14 @@ const metricColumns = [
   ["Change (pp)", "Test accuracy minus validation accuracy in percentage points, calculated before rounding.",
     run => run.test_accuracy == null || run.validation_accuracy == null ? null : 100*(run.test_accuracy-run.validation_accuracy),
     value => (value > 0 ? "+" : "") + value.toFixed(1)],
+  ["Input size", "Scalar values presented to the classifier per shape. The MLP uses the concatenated descriptor length at the selected k. PointNet uses 1,024 XYZ triples. Utonia reports the pooled embedding sent to its linear head. DiffusionNet receives XYZ plus mass, eigenbasis, and gradient operators in separate tensors.",
+    run => run.model === "diffusionnet" ? DATA.point_count * 3 : run.float_inputs,
+    (value,run) => value.toLocaleString() + (run.model === "diffusionnet" ? " + operators" : "")],
   ["Loops", "Time spent in the training and validation loops across epochs.", run => run.training_seconds, seconds],
   ["Fit", "Wall-clock time for the training run, including input loading, training, validation and checkpointing.", run => run.fit_seconds, seconds],
-  ["Prep", "Reported setup time for the shared shape cache and any model-specific preparation. For Utonia, this includes frozen feature extraction.",
+  ["Prep", "Reported shared preprocessing wall time. For the weighted MLP sweep, this starts with sampled XYZ and covers one shared 64-mode solve per shape and descriptor generation for all four k values. Older runs use their recorded cache timings where available.",
     run => run.reported_timing?.prep_seconds, seconds],
-  ["Total", "Reported preparation time plus fit wall time.", run => run.reported_timing?.total_seconds, seconds],
+  ["Total", "Reported shared preparation plus the selected run's fit time. Shared preparation is reused across configurations, so these totals should not be summed across rows.", run => run.reported_timing?.total_seconds, seconds],
   ["Prep", "Median online preprocessing time on CPU, measured one validation shape at a time from sampled points. Utonia also uses precomputed normals.",
     run => run.reported_timing?.cpu_prep_ms, milliseconds],
   ["Predict", "Median CPU forward pass and class prediction time with inputs already prepared, measured at batch size one.",
@@ -219,7 +244,7 @@ DATA.runs.map((run,index) => ({run,index}))
   .sort((a,b) => b.run.accuracy - a.run.accuracy || a.run.name.localeCompare(b.run.name))
   .forEach(({run,index}) => {
     const row = text($("results-body"),"tr","");
-    text(row,"th",run.name).setAttribute("scope","row");
+    text(row,"th",runLabel(run)).setAttribute("scope","row");
     const buttons = text(text(row,"td",""),"div","","buttons");
     const assignA = text(buttons,"button","A");
     const assignB = text(buttons,"button","B");
@@ -230,13 +255,30 @@ DATA.runs.map((run,index) => ({run,index}))
     resultControls[index] = {row,assignA,assignB};
     metricColumns.forEach(([, ,valueFor,format]) => {
       const value = valueFor(run);
-      const cell = text(row,"td",Number.isFinite(value) ? format(value) : "—");
+      const cell = text(row,"td",Number.isFinite(value) ? format(value,run) : "—");
       if (!Number.isFinite(value)) cell.title = "Metric unavailable for this run";
     });
   });
 function selectRun(slot,index) {
   if (slot === "a") runA = index;
   else runB = index;
+  update();
+}
+function filterRuns() {
+  const visible = DATA.runs.map((run,index) => ({run,index})).filter(({run}) => visibleRun(run));
+  for (const id of ["run-a","run-b"]) {
+    $(id).replaceChildren();
+    for (const {run,index} of visible) option($(id),index,runLabel(run));
+  }
+  resultControls.forEach(({row},i) => { row.hidden = !visibleRun(DATA.runs[i]); });
+  function replaceSelection(index) {
+    const current = DATA.runs[index];
+    if (visibleRun(current)) return index;
+    const equivalent = visible.find(({run}) => run.model === "mlp" && run.input === current.input);
+    return (equivalent || visible.find(({run}) => run.model === "mlp") || visible[0]).index;
+  }
+  runA = replaceSelection(runA);
+  runB = replaceSelection(runB);
   update();
 }
 function canvasContext(canvas, width, height) {
@@ -585,8 +627,15 @@ function drawGallery() {
       text(body,"p",(j===0 ? "A" : "B") + " predicts " + classes[predicted],
         predicted === object.label ? "correct" : "error");
     });
-    $("gallery").append(card); pointCloud(canvas,object.points);
+    $("gallery").append(card); pointCloud(canvas,previewPoints(object));
   });
+}
+function previewPoints(object) {
+  if (object.points) return object.points;
+  const packed = Uint8Array.from(atob(object.points_i16), byte => byte.charCodeAt(0));
+  const view = new DataView(packed.buffer);
+  return Array.from({length: view.byteLength / 6}, (_, i) =>
+    [0, 2, 4].map(offset => view.getInt16(6*i + offset, true) / 10000));
 }
 function selectClass(row, prediction) {
   selectedPair=null;
@@ -624,6 +673,10 @@ function resizeGraph() {
 }
 $("run-a").onchange = event => selectRun("a",Number(event.target.value));
 $("run-b").onchange = event => selectRun("b",Number(event.target.value));
+modeSelect.onchange = event => {
+  selectedK = Number(event.target.value);
+  filterRuns();
+};
 $("normal-mode").onclick = () => { difference=false; update(); };
 $("difference-mode").onclick = () => { difference=true; update(); };
 $("category").onchange = event => selectClass(Number(event.target.value),null);
@@ -640,12 +693,12 @@ $("motion").onclick = () => {
 $("reset").onclick = resetNodes;
 function saveCanvas(id) {
   const link=document.createElement("a");
-  link.download="shrec-"+id+"-"+DATA.split+".png"; link.href=$(id).toDataURL("image/png"); link.click();
+  link.download=DATA.cache+"-"+id+"-"+DATA.split+".png"; link.href=$(id).toDataURL("image/png"); link.click();
 }
 $("save-matrix").onclick = () => saveCanvas("matrix");
 $("save-graph").onclick = () => saveCanvas("graph");
 window.addEventListener("resize",resizeGraph);
-resizeGraph(); update(); animate();
+resizeGraph(); filterRuns(); animate();
 </script>
 </body>
 </html>

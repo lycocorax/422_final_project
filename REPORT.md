@@ -35,13 +35,12 @@ Status as of 2026-12-07. The question (from PLAN.md): can a small set of Laplaci
 ### Spectral representation
 
 - The generalized eigenproblem `C φ = λ M φ` is solved with sparse shift-invert (`eigsh`), or with a dense solver for small inputs.
-- Every shape is scaled to unit surface area. Eigenvalues then follow Weyl's law, λ_j ≈ 4πj, for every shape. Heat times and band edges come from this law, so they are the same for all shapes.
+- Every shape is scaled to unit surface area. Eigenvalues then follow Weyl's law, λ_j ≈ 4πj, for every shape. Heat times come from this law, so they are the same for all shapes.
 - Coefficients are `φᵀ M X` (Karni–Gotsman). Each eigenvector's sign is fixed so that its largest projection is positive.
 - Invariant features:
   - log shape DNA (eigenvalues);
   - log heat trace;
-  - pooled heat kernel signature (area-weighted mean, std and max);
-  - band energies.
+  - pooled heat kernel signature (area-weighted mean, std and max).
 
 Five Laplacians are available:
 
@@ -73,10 +72,6 @@ Five Laplacians are available:
 | R2 `coeff` | k × 3 coefficients |
 | R3 `dna`, `heat` | log eigenvalues, log heat trace |
 | R4 `hks` | pooled heat kernel signature |
-| R5 `energy` | band energies |
-| `invariant` | R3 + R4 + R5 |
-| R6 `all` | R2 + R3 + R4 + R5 |
-| `tokens` | one token per mode (log λ, coefficients, energy) |
 | `utonia` | frozen features from a pretrained model |
 
 The cache stores k = 8, 16, 32, 64 and 128 modes for the k sweep.
@@ -87,7 +82,6 @@ The cache stores k = 8, 16, 32, 64 and 128 modes for the k sweep.
 |---|---|---|
 | `mlp` | spectral vectors | 3 × 256, LayerNorm, GELU, dropout 0.2 |
 | `linear` | Utonia features | linear probe |
-| `tokens` | spectral tokens | transformer, 4 layers × 128, masked padding |
 | `pointnet` | points | original shared MLP + max pool |
 | `pointnet2` | points | PointNet++ SSG (512/128/all centers) |
 | `dgcnn` | points | k = 20, 4 EdgeConv layers, 1.8M parameters |
@@ -132,17 +126,13 @@ ModelNet40, seed 42, a single run each. "Mean class" is the mean per-class accur
 | linear probe | frozen Utonia features | 0.895 | 0.875 | 3 min | 111k |
 | PointNet | raw points (1,024 × 3) | 0.835 | 0.752 | 22 min | 34k |
 | PointNet | reconstruction, k = 32 | 0.831 | 0.767 | 22 min | 34k |
-| MLP | all spectral features, k = 32 | 0.761 | 0.696 | 8 min | 197k |
-| spectral tokens | tokens, k = 32 | 0.747 | 0.685 | 24 min | 816k |
-| MLP | invariant features | 0.720 | 0.667 | 6 min | 172k |
 | MLP | coefficients only, k = 32 | 0.639 | 0.582 | 6 min | 168k |
 
 Observations (one seed only, so treat these as preliminary):
 
 1. **32 modes keep the shape information PointNet uses.** Accuracy on the reconstruction is within 0.4 points of the raw-point accuracy, and the mean class accuracy is slightly higher.
-2. **Invariant features beat raw coefficients** by about 8 points. Coefficients depend on pose and on eigenvector sign and order. The invariants do not. Combining both gives another 4 points.
-3. **The spectral MLPs are much cheaper but less accurate.** They train 3–4 times faster than PointNet, but on these inputs they are 7–20 points less accurate.
-4. **The frozen Utonia probe is the strongest result.** But it uses a large pretrained model. Its pretraining data has not yet been checked for overlap with ModelNet40.
+2. **The coefficient MLP trained faster.** It took 6 minutes versus 22 for PointNet and scored 19.6 percentage points lower.
+3. **The frozen Utonia probe is the strongest result.** But it uses a large pretrained model. Its pretraining data has not yet been checked for overlap with ModelNet40.
 
 **Smoke tests.** All 12 model/input combinations ran end to end on a small cache (3 objects per class). Below is the measured speed per training step (batch 32 × 1,024 points, MPS):
 
@@ -161,7 +151,7 @@ Observations (one seed only, so treat these as preliminary):
 |---|---|---|
 | E1 | all models, 3 seeds | 7 of the cheap seed-42 runs done; seeds 43/44 and the heavy models (PointNet++, DGCNN, PTv3, point transformer, DiffusionNet) not run |
 | E2 | k sweep (8–128) and reconstruction error | caches ready, not trained |
-| E3 | feature ablation R2–R6 | not run |
+| E3 | feature ablation R2–R4 | not run |
 | E4 | graph vs geometric Laplacian (ModelNet40 and SHREC11) | caches ready, not trained |
 | E5 | data efficiency at 1/5/10/100% | not run |
 | E6 | robustness, including pose change on SHREC11 | perturbed caches ready, not evaluated |
