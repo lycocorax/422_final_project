@@ -203,6 +203,17 @@ With `--predict`, saved checkpoints are evaluated on cached inputs and every dis
 
 The 10/10 SHREC split yields one validation shape per class, so validation graphs are coarse and suited to exploration during training. The held-out split has ten shapes per class and gives the graph more opportunities to show repeated mistakes. Use results across multiple training seeds to check whether confusion patterns persist. Shapes use at most 512 display points; prediction uses the full cached model input. The graph and matrix have PNG export buttons. The generated viewer includes per-run predictions and object identifiers, and is a snapshot of completed runs at export time.
 
+## Explore Laplacian eigenvectors
+
+`visualize_eigenvectors.py` exports an offline HTML grid with one row per object and one column per mode. Each point is colored by its eigenvector value on a diverging scale, or by sign to show nodal domains. Modes start at the first nonconstant eigenvector and use the point-cloud Laplacian, eigensolver and sign convention of `prepare.py`, so column `j` is the basis behind cached coefficient row `j`. Each mode is scaled by its largest magnitude. Rotation is synced across objects by default.
+
+```sh
+python visualize_eigenvectors.py --cache data/shrec11-ablation-k8 --modes 8 --per-class 2
+python visualize_eigenvectors.py --cache data/mn40-points --classes airplane chair --per-class 3 --split test --out results/mn40-eigenvectors.html
+```
+
+Caches do not store eigenvectors, so the exporter recomputes them from `raw.npy`. Mesh-Laplacian caches have no point eigenvectors to match, so the viewer shows the robust point-cloud Laplacian of the same samples and says so in its header. Use `--ids` to choose specific manifest objects.
+
 ## Transfer the repository
 
 Still pending before the final submission are workstation validation of all four paths and their timers, measured experiment artifacts, exact figure/table regeneration commands for the final results, and confirmation of Utonia pretraining provenance. This README records the current plan and commands. Dataset files, caches, checkpoints, package versions and completed results must accompany the experiment record separately.
