@@ -9,7 +9,7 @@ Open the standalone [SHREC11 test viewer](results/shrec-test-viewer.html) or [Mo
 - [Current test-run summary](results/test-run-summary.csv) contains all 156 displayed runs, including GPU fit and CPU inference timing.
 - [Paired Laplacian comparison](results/laplacian-ablation-comparison.csv) records the original matched eight-mode operator control. Its weighted caches were solved at eight modes. The later sweep solves at 64 before truncation.
 - [Independent mesh preprocessing benchmark](results/preprocessing-benchmark.csv) measures 120 meshes per dataset for the reported configurations.
-- [Research report](spectral_embeddings_report.tex), [result figures](results/slides_img/hypothesis-figures), [sample shapes](results/slides_img/pointcloud-vis), and [eigenvector slides](results/slides_img/eigenvector-vis).
+- [Result figures](results/slides_img/hypothesis-figures), [sample shapes](results/slides_img/pointcloud-vis), and [eigenvector slides](results/slides_img/eigenvector-vis).
 - [ModelNet40 paired rotation diagnostic](results/paired-rotation-modelnet40.csv) evaluates the current checkpoints on a fixed 300-shape validation subset. Its accuracies use that subset.
 
 | Dataset | Best weighted spectral MLP | Held-out accuracy | Frozen Utonia |
@@ -103,7 +103,7 @@ python benchmark_preprocessing.py --out runs/my-reproduction/preprocessing \
   --dataset modelnet40 data/ModelNet40 runs/my-reproduction/modelnet40/caches/weighted-k8
 ```
 
-Run `python plot_results.py` to regenerate the five published hypothesis figures. After a full rerun with CPU timing and the paired validation diagnostic, add `--results runs/my-reproduction` to generate the figures from your own rerun. Compile the report with two passes of `pdflatex spectral_embeddings_report.tex`.
+Run `python plot_results.py` to regenerate the five published hypothesis figures. After a full rerun with CPU timing and the paired validation diagnostic, add `--results runs/my-reproduction` to generate the figures from your own rerun.
 
 ### Viewer templates
 
