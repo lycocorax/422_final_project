@@ -3,6 +3,7 @@
 from concurrent.futures import ProcessPoolExecutor
 import json
 import os
+import shutil
 from time import perf_counter
 
 import numpy as np
@@ -42,7 +43,10 @@ def prepare(dataset, ks, workers, *, base, out):
         for name, values in buffers[k].items():
             np.save(arrays / f"{name}.npy", values)
         if not (arrays / "raw.npy").exists():
-            os.link(base / "arrays/raw.npy", arrays / "raw.npy")
+            try:
+                os.link(base / "arrays/raw.npy", arrays / "raw.npy")
+            except OSError:  # filesystems such as exFAT have no hard links
+                shutil.copyfile(base / "arrays/raw.npy", arrays / "raw.npy")
         # This derived cache has its own separately measured preparation cost.
         manifest = {**original, "k": [k], "wall_seconds": None, "solve_budget": 64}
         (cache / "manifest.json").write_text(json.dumps(manifest))
