@@ -1,0 +1,233 @@
+\documentclass[11pt]{article}
+\usepackage[letterpaper,margin=0.9in]{geometry}
+\usepackage{amsmath,amssymb,booktabs,tabularx,microtype}
+\usepackage[hidelinks]{hyperref}
+\usepackage{graphicx}
+\setlength{\emergencystretch}{2em}
+\title{Can Compact Spectral Embeddings Preserve Object Semantics?\\
+\large Classification on SHREC11 and ModelNet40}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We test how much class information survives when 1,024 sampled surface points are replaced by a short vector derived from their point-cloud Laplacian. On the 300-shape SHREC11 test split, DNA, heat trace and pooled HKS at 64 modes used 128 scalars and achieved 92.0\% accuracy. PointNet-style and DiffusionNet references achieved 22.7\% and 50.7\%, while the frozen Utonia encoder with a linear head achieved 96.3\%. On ModelNet40, the best spectral MLP used 16 modes and reached 75.2\%, below PointNet-style (83.7\%) and DiffusionNet (85.9\%). Separate paired tests compare weighted and unweighted operators and examine rigid-rotation sensitivity. Compact spectra retain useful class information, with accuracy and computational cost depending on the descriptor and dataset.
+
+\end{abstract}
+
+\section{Introduction and motivation}
+
+A robot learning from 3D observations might use object identity to select a grasp policy, retrieve demonstrations, or group experiences with similar objects. The representation used for recognition should remain useful as an object turns or articulates. The state used for acting may also need the orientation of a handle, the location of a hinge, or the geometry of an accessible contact surface. These requirements motivate separating a compact global recognition signal from the pose and local geometry needed for action. The experiments here use classification as an observable test of the recognition signal. They do not measure affordances, manipulation success, or transfer to real sensor observations.
+
+Point clouds preserve sampled 3D coordinates but have arbitrary row order. A PointNet-style network consumes the complete set and learns which point features to keep through symmetric pooling \cite{qi}. A Laplacian descriptor makes an earlier decision about compression. It uses geometry to define spatial modes and replaces the set with a small vector of spectral summaries before the classifier sees it. The question is whether this bottleneck preserves enough structure to predict what an object is, and whether the answer changes with the kind of variation in the dataset.
+
+We compare two regimes. SHREC11 contains articulated or otherwise deformed versions of a base shape for each class \cite{lian}. It tests recognition across poses of those base shapes. ModelNet40 contains CAD objects from 40 categories with distinct instances and a broad range of structures within and across categories \cite{wu}. Comparing the two helps distinguish recognition of a shape under deformation from generalization across different objects that share a category.
+
+\section{Background and related work}
+
+\subsection{The discrete Laplace--Beltrami operator}
+
+The Laplace--Beltrami operator generalizes the Laplacian to a surface. In a discrete finite-element formulation, a stiffness matrix \(C\) measures variation and a mass matrix \(M\) supplies area weights. For an interior edge \(ij\) of a triangle mesh, the cotangent construction uses
+\[
+ w_{ij}=\tfrac12(\cot\alpha_{ij}+\cot\beta_{ij}),
+ \qquad C_{ij}=-w_{ij},\qquad C_{ii}=\sum_j w_{ij},
+\]
+where the angles are opposite the edge in the incident triangles \cite{meyer}. With this sign convention the Dirichlet energy of a scalar field is
+\[
+ f^\top C f=\tfrac12\sum_{i,j}w_{ij}(f_i-f_j)^2.
+\]
+The generalized eigenproblem is \(C\phi_j=\lambda_j M\phi_j\), with eigenvectors normalized so that \(\Phi^\top M\Phi=I\). Equivalently, one can diagonalize the symmetric \(M^{-1/2} C M^{-1/2}\). Small eigenvalues correspond to modes that vary slowly in the surface metric. Constant modes have zero eigenvalue, with one per connected component. The experiments use Sharp and Crane's robust point-cloud construction \cite{sharpcrane}, which assembles local triangulations and uses a tufted Laplacian. Original triangle connectivity serves surface sampling and normal computation. The spectral operator is rebuilt from the sampled XYZ. The descriptor pipeline normalizes the sum of the masses to one.
+
+\subsection{Coordinate projections, Shape-DNA, and heat}
+
+A centered coordinate signal \(X_c\in\mathbb R^{N\times3}\) has modal coefficients \(A=\Phi_k^\top M X_c\). The corresponding reconstruction \(\Phi_k A\) is the orthogonal projection in the mass-weighted inner product. Its error depends on the discarded components of the coordinate signal. Low reconstruction error need not imply high classification accuracy. A small feature such as a thin handle can have little effect on global coordinate error and still distinguish object categories. Coefficients retain the direction of each projected coordinate vector and can change under rigid rotation. Choosing an eigenvector sign from its largest coordinate projection resolves an isolated sign ambiguity in a given frame. It neither gives rotation invariance nor resolves basis mixing within a repeated eigenspace.
+
+Shape-DNA records the low positive eigenvalues \cite{reuter}. We use their logarithms. Heat diffusion supplies two further summaries. For time \(t>0\), let
+\[
+ K_t(x,x)=\sum_j e^{-t\lambda_j}\phi_j(x)^2,\qquad
+ Z(t)=\sum_j e^{-t\lambda_j}.
+\]
+The diagonal \(K_t(x,x)\) is the heat kernel signature (HKS) at point \(x\) \cite{sun}. Shorter times emphasize finer spatial variation when the basis resolves it; longer times emphasize coarser structure. The heat trace \(Z(t)\) is its area integral in the continuous formulation and depends only on eigenvalues. Per-point HKS additionally uses the spatial distribution of squared eigenfunctions. Our vector pools the mass-weighted mean, standard deviation and maximum of log HKS at 16 times. It preserves distributional information while discarding the locations of individual values. Heat trace also uses 16 times.
+
+Rigid rotations preserve the ideal intrinsic metric. The spectrum and the full HKS are therefore natural invariant descriptors. Squaring removes eigenfunction sign, and summation over an entire repeated eigenspace removes dependence on its basis. A finite discrete implementation can still vary when preprocessing changes neighborhoods, near-degenerate modes exchange order, or truncation cuts through a cluster of eigenvalues. Nonrigid articulation is a different perturbation. Local surface distances can be approximately preserved under bending, but stretching or changes in discrete neighborhood connections can alter the operator. We distinguish these effects in the experiments.
+
+\subsection{Learned encoders}
+
+\textbf{PointNet.} Qi et al.\ introduced a shared pointwise network and symmetric aggregation for unordered point sets \cite{qi}. Our PointNet-style implementation uses an XYZ MLP, max pooling, and a classification head. Its max pooling gives permutation invariance. The implementation does not include the original paper's learned alignment modules. Its coordinate features are sensitive to changes in orientation unless the training distribution or learned mapping compensates.
+
+\textbf{DiffusionNet.} Sharp et al.\ learn spatial diffusion at trainable time scales and combine the resulting per-point features with gradient operations \cite{diffusionnet}. The implementation here uses four width-128 blocks, XYZ input, 128 cached eigenmodes and mass-weighted global pooling. This comparison is particularly informative because DiffusionNet also uses spectral operators but retains per-point activations through the network. Its results concern our sampled-point XYZ configuration. The paper examines additional discretizations and input features, so the comparison does not rank the complete methods under their respective published protocols.
+
+\textbf{Utonia.} Utonia is a pretrained Point Transformer V3 encoder designed for point clouds across domains \cite{utonia}. We freeze the encoder, supply sampled coordinates and face normals with zero-filled color channels, and concatenate mean and max pooled features into a 2,772-dimensional vector. A linear classifier is trained for each dataset. This assesses transfer from a pretrained model. Pretraining, the normals, and the larger representation make it a different comparison from the three scratch-trained pipelines. The pretraining corpus includes CAD data and overlap with these evaluation shapes was not audited in this project.
+
+\section{Hypotheses}
+
+\textbf{Representation sufficiency.} A short spectral vector should preserve class-relevant shape information. If geometry is sufficiently distinctive at low frequencies, the classifier should perform well with far fewer inputs than the raw point array. We compare sizes at the classifier interface. PointNet also pools down to a small learned feature internally, and the spectral pipeline still processes the original point cloud to construct its input.
+
+\textbf{Invariance and dataset dependence.} Removing coordinate orientation should help when the label is stable across pose. We expect eigenvalue- and heat-based descriptors to be particularly useful for SHREC11, where variation within a class is dominated by deformations of a source shape. We also expect global pooling and severe mode truncation to discard information useful for distinguishing CAD categories. If orientation sensitivity is part of the explanation, rotating fixed point samples should change the predictions of coordinate-based classifiers more than the predictions of the summary-only MLP. This diagnostic addresses rigid rotation. It cannot recreate the dataset contrast by itself.
+
+\section{Experiments}
+
+\subsection{Data, training, and evaluation}
+
+Both pipelines sample 1,024 points per mesh, choosing faces by area and positions by barycentric sampling. Mesh preprocessing centers geometry at its bounding-box midpoint and scales it to unit maximum point radius before sampling. Each dataset uses its own cache and models. The training and split seeds are 42; all reported primary runs trained for 200 epochs. We use the checkpoint with the highest validation mean class accuracy, taking the earliest checkpoint on a tie.
+
+\textbf{SHREC11.} The local split uses 270 training, 30 validation and 300 held-out test shapes across 30 classes. There is one validation shape per class. The held-out viewer contains per-object predictions.
+
+\textbf{ModelNet40.} The split uses 8,858 training, 985 validation and 2,468 held-out test shapes across 40 classes. The viewer contains saved test confusion matrices.
+
+\textbf{Weighted MLP sweep.} Both datasets use the 15 nonempty combinations of XYZ coefficients, Shape-DNA, heat trace and HKS at \(k=8,16,32,64\), with no augmentation. The latest sweep solves for 64 positive modes, truncates to the requested \(k\), and computes the selected heat summaries at that budget. All weighted MLPs were fit on RTX 4090 GPUs. The PointNet, DiffusionNet and Utonia reference checkpoints are reused across \(k\).
+
+\subsection{Unweighted operator control}
+
+The original operator control repeats the 15-configuration MLP grid on each dataset with the combinatorial point-cloud Laplacian \(L=D-A\), where \(A\) is a binary symmetric adjacency matrix and \(D\) contains its vertex degrees. The unweighted graph uses the same off-diagonal neighborhood pattern as the robust weighted operator. Its eigenproblem uses the identity mass matrix, so the main comparison changes both the edge weights and the mass convention while preserving connectivity. The two caches contain identical sampled coordinates and object order. Both grids use eight positive modes for every descriptor group, 1,024 points, the same split and seed, 200 epochs, and no augmentation.
+
+Both operators use the same fixed descriptor formulas and diffusion times. The numerical scales of the graph and area-normalized weighted spectra can differ. The comparison therefore measures the effect of replacing the operator in this feature pipeline, including the resulting change in which diffusion scales are informative. Retuning the feature scales for the graph would be a separate experiment.
+
+The difference in scale is substantial. The median eighth positive eigenvalue is 0.146 on unweighted SHREC11 and 0.203 on unweighted ModelNet40, versus 64.3 and 88.8 for the weighted operator. The fixed diffusion times also probe a narrower effective range of attenuation. The graph control still uses the robust point-cloud operator to establish this shared neighborhood pattern.
+
+\subsection{Timing and representation size}
+
+Training fit wall time includes input loading, optimization, validation and checkpoint I/O. The weighted sweep's shared preparation is measured once per dataset with 12 CPU workers, from existing sampled XYZ through the 64-mode solve and all descriptors. It took 4.62\,s on SHREC11 and 73.50\,s on ModelNet40. The viewer reports this shared preparation plus each configuration's fit for reference. Baselines retain original cache preparation timers where those measurements exist. Full-dataset sampling-only preparation was unmeasured for PointNet. Utonia timing covers extraction and head adaptation with pretrained weights available.
+
+CPU inference uses 30 validation shapes at batch size one with one CPU thread. It starts from sampled XYZ, plus precomputed normals for Utonia, and includes online operator or feature construction, input handoff and prediction. It excludes mesh reads, sampling and weight loading. The median configuration's end-to-end latency in the weighted sweep was 68.2\,ms on SHREC11 and 65.9\,ms on ModelNet40. The independent 120-mesh preprocessing benchmark uses a mesh-file input boundary and is reported separately.
+
+The SHREC11 winner has \(64+16+48=128\) scalars, versus \(1{,}024\times3=3{,}072\) for raw XYZ. The ModelNet40 MLP winner has \(3(16)+16+48=112\) scalars. These are input sizes rather than parameter counts or full pipeline costs.
+
+\section{Results}
+
+\subsection{Held-out accuracy across mode counts}
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Best weighted MLP by held-out accuracy at each mode count, with reference models. The CPU column is median batch-one inference including online preparation.}
+\label{tab:sweep}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Dataset & Configuration & \(k\) & Test (\%) & Fit (s) & CPU (ms)\\
+\midrule
+SHREC11 & DNA + Heat + HKS & 8 & 78.00 & 5.09 & 69.63 \\
+ & DNA + Heat + HKS & 16 & 80.33 & 4.37 & 67.77 \\
+ & DNA + Heat + HKS & 32 & 86.00 & 5.03 & 68.08 \\
+ & DNA + Heat + HKS & 64 & 92.00 & 5.06 & 67.36 \\
+ & Utonia + linear head & -- & 96.33 & 2.43 & 508.61 \\
+ & DiffusionNet & -- & 50.67 & 418.02 & 559.47 \\
+ & PointNet-style & -- & 22.67 & 5.57 & 0.38 \\
+\midrule
+ModelNet40 & Coeff. + DNA + Heat + HKS & 8 & 75.12 & 120.30 & 64.74 \\
+ & Coeff. + DNA + HKS & 16 & 75.24 & 124.87 & 69.77 \\
+ & Coeff. + DNA + HKS & 32 & 72.45 & 126.78 & 69.61 \\
+ & Coeff. + DNA + HKS & 64 & 70.54 & 116.46 & 66.90 \\
+ & Utonia + linear head & -- & 89.47 & 36.80 & 651.00 \\
+ & DiffusionNet & -- & 85.90 & 9052.95 & 568.83 \\
+ & PointNet-style & -- & 83.67 & 131.44 & 0.41 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On SHREC11, DNA + heat + HKS led at every tested mode count, rising from 78.0\% at eight modes to 92.0\% at 64. On ModelNet40, coefficients + DNA + HKS led the MLP grid at 16 modes (75.24\%), followed by the best eight-mode configuration (75.12\%). DNA + heat + HKS improved from 60.41\% to 67.18\% between eight and 64 modes on ModelNet40. More modes helped that descriptor on both datasets, while the best ModelNet40 configuration favored a smaller budget.
+
+
+\subsection{Paired rigid rotations}
+To test sensitivity to orientation directly, we kept the checkpoints fixed and applied one independent uniform random rotation from \(\mathrm{SO}(3)\) to each cloud. We used all 300 SHREC test clouds with the original eight-mode checkpoints and a random subset of 300 ModelNet40 validation clouds with the current checkpoints. The random generator was initialized with seed 2026 for each dataset. Rotations were generated with SciPy's \texttt{Rotation.random} after subset selection. We rotated cached XYZ about the origin, kept the sampled points and their indices fixed, and recomputed the robust operators and descriptors both before and after rotation. Each eigensolver used the cache row index as its random seed on both sides of the pair.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Paired rigid-rotation diagnostic. Accuracy and prediction agreement are percentages over 300 examples per row. Agreement measures equality of predictions before and after rotation, regardless of correctness.}
+\label{tab:rotation}
+\begin{tabularx}{\linewidth}{@{}Xrrr@{}}
+\toprule
+Checkpoint & Original & Rotated & Agreement\\
+\midrule
+\multicolumn{4}{@{}l}{\emph{SHREC11 held-out test}}\\
+PointNet-style (XYZ) & 22.7 & 4.3 & 7.7\\
+MLP: coefficients & 34.7 & 8.0 & 5.3\\
+MLP: DNA + heat + HKS & 78.0 & 77.7 & 99.0\\
+MLP: HKS & 74.0 & 74.0 & 99.3\\
+\addlinespace
+\multicolumn{4}{@{}l}{\emph{ModelNet40 validation subset}}\\
+PointNet-style (XYZ) & 90.3 & 5.0 & 4.7\\
+MLP: coefficients + DNA + HKS (\(k=16\)) & 78.3 & 30.3 & 28.7\\
+MLP: DNA + heat + HKS (\(k=64\)) & 70.7 & 71.3 & 98.3\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The SHREC summary-only model makes almost the same predictions after rotation, while the coefficient-only model and PointNet-style baseline are substantially orientation sensitive. The ModelNet40 PointNet checkpoint's original-frame performance on the subset is far higher than its performance under arbitrary rotation of the same clouds. Its advantage in the original frame can coexist with poor robustness to orientation shifts. The diagnostic does not measure how frequent such rotations are in either original dataset, and it does not test DiffusionNet or Utonia. It also leaves open how much of the SHREC advantage comes from tolerance to nonrigid deformation rather than rigid orientation.
+
+\subsection{Weighted versus unweighted Laplacian}
+
+Table~\ref{tab:graph-ablation} compares the same feature combinations on the same held-out objects. Accuracy is based on 300 SHREC11 and 2,468 ModelNet40 test objects. Each configuration uses the checkpoint selected by mean class accuracy on its validation split. The best test scores summarize the grid retrospectively.
+
+\textbf{SHREC11.} The strongest weighted input was DNA + Heat + HKS at 78.00\%. The strongest unweighted input (DNA + HKS and DNA + Heat + HKS) reached 66.00\%. Averaged over the 15 matched configurations, the change from weighted to unweighted was -20.38 percentage points, with 0 improvements and 0 ties.
+
+\textbf{ModelNet40.} The strongest weighted input was Coeff. + DNA + Heat + HKS at 74.68\%. The strongest unweighted input (Coeff. + DNA + Heat) reached 71.72\%. Averaged over the 15 matched configurations, the change from weighted to unweighted was -9.67 percentage points, with 0 improvements and 0 ties.
+
+In the original eight-mode operator control, DNA + heat + HKS reached 60.53\% on ModelNet40. In the weighted grid, adding XYZ coefficients improved all seven matched ModelNet40 comparisons by an average of 22.06 points, while the same addition reduced SHREC accuracy by 10.10 points on average. For the best weighted ModelNet40 input, switching operators changed test accuracy by -4.29 points. The PointNet-style, DiffusionNet and frozen Utonia references reached 83.67\%, 85.90\% and 89.47\% on the ModelNet40 held-out split, respectively.
+
+On SHREC11, the unweighted shared cache build took 11.50 seconds and the median MLP fit took 5.01 seconds. The cache build produced descriptors for all objects and was reused for every combination.
+
+On ModelNet40, the unweighted shared cache build took 323.28 seconds and the median MLP fit took 118.52 seconds. The cache build produced descriptors for all objects and was reused for every combination.
+
+The median configuration's batch-one CPU inference latency, including feature construction, was 30.9\,ms for the graph grid on SHREC11. On ModelNet40 it was 29.2\,ms for the graph grid and 28.9\,ms for the weighted grid. These latency measurements start from sampled XYZ and exclude mesh reading and sampling. Graph construction still uses the robust operator's sparsity pattern to select neighbors, so dropping weights does not remove that preprocessing step.
+
+\begin{table}[p]
+\centering
+\small
+\caption{Held-out accuracy for all paired MLP configurations. Weighted and graph accuracy are percentages. \(\Delta\) is graph minus weighted accuracy in percentage points.}
+\label{tab:graph-ablation}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+& \multicolumn{3}{c}{SHREC11} & \multicolumn{3}{c}{ModelNet40}\\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+Input features & Weighted & Graph & \(\Delta\) & Weighted & Graph & \(\Delta\)\\
+\midrule
+Coeff. & 34.67 & 25.00 & -9.67 & 68.52 & 60.86 & -7.66 \\
+DNA & 68.67 & 59.33 & -9.33 & 48.82 & 41.53 & -7.29 \\
+Heat & 58.00 & 10.00 & -48.00 & 32.90 & 14.34 & -18.56 \\
+HKS & 74.00 & 31.33 & -42.67 & 54.46 & 30.55 & -23.91 \\
+Coeff. + DNA & 57.00 & 45.33 & -11.67 & 73.87 & 69.33 & -4.54 \\
+Coeff. + Heat & 48.67 & 33.33 & -15.33 & 72.37 & 66.29 & -6.08 \\
+Coeff. + HKS & 62.33 & 33.67 & -28.67 & 73.22 & 68.15 & -5.06 \\
+DNA + Heat & 71.67 & 60.00 & -11.67 & 50.97 & 42.14 & -8.83 \\
+DNA + HKS & 75.00 & 66.00 & -9.00 & 59.81 & 50.24 & -9.56 \\
+Heat + HKS & 74.33 & 35.67 & -38.67 & 53.77 & 27.43 & -26.34 \\
+Coeff. + DNA + Heat & 59.33 & 43.67 & -15.67 & 74.03 & 71.72 & -2.31 \\
+Coeff. + DNA + HKS & 69.33 & 52.67 & -16.67 & 74.59 & 69.89 & -4.70 \\
+Coeff. + Heat + HKS & 64.67 & 41.67 & -23.00 & 72.93 & 67.34 & -5.59 \\
+DNA + Heat + HKS & 78.00 & 66.00 & -12.00 & 60.53 & 50.16 & -10.37 \\
+Coeff. + DNA + Heat + HKS & 67.67 & 54.00 & -13.67 & 74.68 & 70.38 & -4.29 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion}
+
+\textbf{Why the relative advantage changes.} SHREC11 asks whether a deformed version of an object can be associated with its source shape class. Intrinsic geometry can remain informative when an extremity moves in world coordinates. With few labeled examples per class, a representation that encodes this prior can ease the learning problem. The positive HKS and DNA ablations support a role for intrinsic shape, and the rotation diagnostic isolates a narrower mechanism by holding surface samples fixed. ModelNet40 asks for broader generalization across CAD instances. Local structures, their spatial arrangement, and axes that may be informative in the original coordinate frames can help distinguish categories. A pointwise learned representation can exploit those cues while a pooled spectrum discards spatial relationships. These mechanisms are compatible. Observed accuracy differences also reflect training-set size, distinct objects and class definitions, spectral support, and the particular baseline implementations. A rotation intervention on fixed checkpoints tests sensitivity under that intervention; it does not randomize those dataset differences or isolate nonrigid deformation.
+
+\textbf{The accuracy and compute trade-off.} On SHREC11, the leading 64-mode MLP achieves a compact representation, with a median CPU inference latency of 67.36\,ms from sampled points. Most of that time is feature preparation. With the features already prepared, prediction takes less than one millisecond. Reusing an embedding for an object track or catalog entry could amortize the operator cost. If a robot needs to classify every incoming observation from scratch, the preprocessing boundary matters. PointNet's fast end-to-end path follows from operating directly on coordinates. DiffusionNet spends additional time building operators and executing a per-point network. Utonia makes strong predictions with a cheap linear head after embedding, and the CPU benchmark shows the cost of the frozen encoder when recomputed for a new observation. These figures describe this software and hardware setup, including how much preprocessing is cached.
+
+\textbf{Sampling resolution and next tests.} A surface sample of 1,024 points can miss thin structures and can create Euclidean neighborhood shortcuts between nearby limbs or sheets. Increasing the sample to 1,536 points could improve operator estimation, improve point-model access to details, or affect both. It would leave an eight-mode descriptor with the same dimensionality and low-frequency bottleneck. The recorded runs do not quantify the net effect of a denser cloud. A controlled follow-up would reuse splits, train every model at both sample counts, use deterministic nested samples or repeated sampling seeds, and vary \(k\) independently of point count. Further controls would include rotation augmentation and invariant per-point inputs for the learned baselines, and recalibrating heat times for the combinatorial spectrum. Repeated training seeds and a split across distinct source shapes when feasible would help separate architecture effects from checkpoint variance and template recognition. Robotics evaluation would require partial depth observations, occlusion, density variation, and a task that tests whether the representation predicts manipulation-relevant information.
+
+\section{Conclusion}
+
+A short spectral embedding preserved enough object geometry to classify deformed SHREC11 shapes substantially better than the tested scratch-trained XYZ baselines. The clearest ablation result is the consistent value of HKS and Shape-DNA. The ModelNet40 results delimit that conclusion. Point-processing models with access to local or orientation-dependent cues outperformed the measured compact vectors on its held-out split. The paired operator control shows how the choice of spectral operator and feature scaling affects what a small vector retains. For robotics, the evidence supports using spectral summaries as inputs to recognition when intrinsic geometry is informative, with live preprocessing cost and the need for pose and local geometry considered at the downstream task boundary.
+
+\paragraph{Experiment provenance.}
+The latest weighted checkpoints and benchmarks come from \texttt{runs/mlp-e200-mode-ablation}. The two test viewers and \texttt{results/test-run-summary.csv} preserve the displayed metrics. The original paired eight-mode operator control is reported in \texttt{results/laplacian-ablation-comparison.csv}. The current ModelNet40 rotation diagnostic is reported in \texttt{results/paired-rotation-modelnet40.csv}.
+
+\begin{thebibliography}{9}
+\bibitem{qi} C. R. Qi, H. Su, K. Mo, and L. J. Guibas. PointNet: Deep Learning on Point Sets for 3D Classification and Segmentation. CVPR, 2017. \href{https://arxiv.org/abs/1612.00593}{arXiv:1612.00593}.
+\bibitem{diffusionnet} N. Sharp, S. Attaiki, K. Crane, and M. Ovsjanikov. DiffusionNet: Discretization Agnostic Learning on Surfaces. ACM Transactions on Graphics, 2022. \href{https://arxiv.org/abs/2012.00888}{arXiv:2012.00888}.
+\bibitem{utonia} Y. Zhang et al. Utonia: Toward One Encoder for All Point Clouds. ICML, 2026. \href{https://arxiv.org/abs/2603.03283}{arXiv:2603.03283}.
+\bibitem{meyer} M. Meyer, M. Desbrun, P. Schr\"oder, and A. H. Barr. Discrete Differential-Geometry Operators for Triangulated 2-Manifolds. In \emph{Visualization and Mathematics III}, 2003. \href{https://doi.org/10.1007/978-3-662-05105-4_2}{DOI}.
+\bibitem{sharpcrane} N. Sharp and K. Crane. A Laplacian for Nonmanifold Triangle Meshes. Computer Graphics Forum, 2020. \href{https://doi.org/10.1111/cgf.14069}{DOI}.
+\bibitem{reuter} M. Reuter, F.-E. Wolter, and N. Peinecke. Laplace--Beltrami Spectra as Shape-DNA of Surfaces and Solids. Computer-Aided Design, 2006. \href{https://doi.org/10.1016/j.cad.2005.10.011}{DOI}.
+\bibitem{sun} J. Sun, M. Ovsjanikov, and L. J. Guibas. A Concise and Provably Informative Multi-Scale Signature Based on Heat Diffusion. Computer Graphics Forum, 2009. \href{https://doi.org/10.1111/j.1467-8659.2009.01515.x}{DOI}.
+\bibitem{lian} Z. Lian et al. SHREC'11 Track: Shape Retrieval on Non-rigid 3D Watertight Meshes. Eurographics Workshop on 3D Object Retrieval, 2011. \href{https://doi.org/10.2312/3DOR/3DOR11/079-088}{DOI}.
+\bibitem{wu} Z. Wu et al. 3D ShapeNets: A Deep Representation for Volumetric Shapes. CVPR, 2015. \href{https://arxiv.org/abs/1406.5670}{arXiv:1406.5670}.
+\end{thebibliography}
+\end{document}

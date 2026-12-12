@@ -1,9 +1,9 @@
 """Train one classifier on a prepared cache and evaluate the validation-selected weights.
 
---model picks the network and --input the representation (PLAN.md, sections 6-7):
+--model picks the network and --input the representation:
 
   point models  pointnet, pointnet2, dgcnn, transformer, ptv3   inputs: raw, recon
-  vector models mlp, linear                                     inputs: coeff, dna, heat, hks,
+  vector models mlp, linear                                     inputs: coeff, coeff-dna, dna, heat, hks,
                                                                 energy, invariant, all, utonia
   tokens        spectral token transformer                      input: tokens
   diffusionnet  DiffusionNet on the sampled points              input: diffusion
@@ -12,6 +12,7 @@
 import argparse
 import json
 import time
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -28,7 +29,14 @@ VECTOR_FEATURES = {
     "dna": ["shape_dna"], "heat": ["heat_trace"], "hks": ["hks"], "energy": ["band_energy"],
     "invariant": ["shape_dna", "heat_trace", "hks", "band_energy"],
 }
-VECTOR_INPUTS = {"coeff", "all", "utonia", *VECTOR_FEATURES}
+# All nonempty subsets of four summaries, with coefficients independently included.
+ABLATION_FEATURES = {"coeff": ("coeff",)}
+for size in range(1, 5):
+    for groups in combinations(("dna", "heat", "hks", "energy"), size):
+        ABLATION_FEATURES["-".join(groups)] = groups
+        ABLATION_FEATURES["coeff-" + "-".join(groups)] = ("coeff", *groups)
+VECTOR_INPUTS = {"coeff", "coeff-dna", "coeff-dna-hks-energy", "all", "utonia",
+                 *VECTOR_FEATURES, *ABLATION_FEATURES}
 COMPATIBLE = {
     **{name: POINT_INPUTS for name in models.POINT_MODELS},
     "mlp": VECTOR_INPUTS, "linear": VECTOR_INPUTS, "tokens": {"tokens"}, "diffusionnet": {"diffusion"},
@@ -61,6 +69,16 @@ def read_input(sample, name, k, points):
         return sample[f"recon_{k}"][:points]
     if name == "coeff":
         return sample["coeff"][:k]
+    if name == "coeff-dna":
+        eigenvalues = sample["eigenvalues"][:k]
+        log_eigenvalues = np.zeros_like(eigenvalues)
+        np.log(np.maximum(eigenvalues, 1e-12), out=log_eigenvalues, where=eigenvalues > 0)
+        return np.concatenate([sample["coeff"][:k].ravel(), log_eigenvalues])
+    if name == "coeff-dna-hks-energy":
+        return np.concatenate([read_input(sample, "coeff-dna", k, points), sample["hks"], sample["band_energy"]])
+    if name in ABLATION_FEATURES and len(ABLATION_FEATURES[name]) > 1:
+        return np.concatenate([read_input(sample, group, k, points).ravel()
+                               for group in ABLATION_FEATURES[name]])
     if name == "all":
         return np.concatenate([sample["coeff"][:k].ravel(), read_input(sample, "invariant", k, points)])
     if name == "tokens":
@@ -89,15 +107,20 @@ class DiffusionDataset(Dataset):
             self.arrays = cache.Arrays(self.ops_dir)
         a, row = self.arrays, self.records[i]
         j = row["index"]
-        n = a["mass"].shape[1]
-        out = {name: torch.from_numpy(np.array(a[name][j], dtype=np.float32)) for name in ("x", "mass", "evals", "evecs")}
-        idx = torch.from_numpy(np.array(a["grad_index"][j], dtype=np.int64))
-        for name in ("gradX", "gradY"):
-            g = torch.zeros(n * n)
-            # Padding entries point at (0, 0) with value 0, so index_put_ with accumulate is harmless.
-            g.index_put_((idx[0] * n + idx[1],), torch.from_numpy(np.array(a[name][j], dtype=np.float32)), accumulate=True)
-            out[name] = g.view(n, n)
-        return out, row["label"]
+        return diffusion_input(cache.ObjectView(a, j)), row["label"]
+
+
+def diffusion_input(sample):
+    out = {name: torch.from_numpy(np.array(sample[name], dtype=np.float32))
+           for name in ("x", "mass", "evals", "evecs")}
+    n = len(out["mass"])
+    idx = torch.from_numpy(np.array(sample["grad_index"], dtype=np.int64))
+    for name in ("gradX", "gradY"):
+        g = torch.zeros(n * n)
+        # Padded entries have zero weight, so accumulated writes are harmless.
+        g.index_put_((idx[0] * n + idx[1],), torch.from_numpy(np.array(sample[name], dtype=np.float32)), accumulate=True)
+        out[name] = g.view(n, n)
+    return out
 
 
 def load_inputs(cache_dir, records, args):
@@ -197,18 +220,45 @@ def check_args(args, manifest):
     if args.input not in COMPATIBLE[args.model]:
         raise ValueError(f"--model {args.model} takes --input from {sorted(COMPATIBLE[args.model])}")
     spectral_input = args.input not in {"raw", "utonia", "diffusion"}
-    if spectral_input and args.k not in manifest["k"]:
-        raise ValueError(f"choose --k from cache values {manifest['k']}")
-    needs_features = args.input in VECTOR_FEATURES or args.input == "all"
-    if needs_features and manifest.get("laplacian", "graph") not in ("cotan", "robust", "points"):
-        raise ValueError("invariant features need a cache prepared with a geometric Laplacian")
+    if spectral_input:
+        prefix_inputs = {"coeff", "coeff-dna", "coeff-dna-hks-energy", "dna", "invariant", "all", "tokens",
+                         *ABLATION_FEATURES}
+        if args.input in prefix_inputs:
+            if not 1 <= args.k <= max(manifest["k"]):
+                raise ValueError(f"choose --k between 1 and {max(manifest['k'])}")
+        elif args.k not in manifest["k"]:
+            raise ValueError(f"choose --k from cache values {manifest['k']}")
+    needs_features = (args.input in VECTOR_FEATURES or args.input in {"all", "coeff-dna-hks-energy"}
+                      or any(group != "coeff" for group in ABLATION_FEATURES.get(args.input, ())))
+    if needs_features and manifest.get("laplacian", "graph") not in ("cotan", "robust", "points", "points-graph"):
+        raise ValueError("invariant features need a geometric or unweighted point-cloud Laplacian cache")
     if args.points is None:
         args.points = manifest["points"]
     if not 1 <= args.points <= manifest["points"]:
         raise ValueError(f"choose a point count between 1 and {manifest['points']}")
+    if args.input == "utonia":
+        features = args.cache / "arrays" / f"utonia_{args.utonia}.npy"
+        if not features.is_file():
+            raise FileNotFoundError(
+                f"Missing frozen features at {features}. Run utonia_features.py on this cache "
+                "with the matching --preset and --scale before training."
+            )
+    if args.input == "diffusion":
+        operator_dir = args.cache / "diffusion_ops"
+        required = ("x", "mass", "evals", "evecs", "grad_index", "gradX", "gradY")
+        missing = [name for name in required if not (operator_dir / f"{name}.npy").is_file()]
+        timing = operator_dir / "timing.json"
+        if missing or not timing.is_file():
+            raise FileNotFoundError(
+                f"Incomplete DiffusionNet operators at {operator_dir}. "
+                f"Run diffusion_ops.py --cache {args.cache} before training."
+            )
+        if json.loads(timing.read_text(encoding="utf-8"))["failures"]:
+            raise ValueError(f"DiffusionNet operator preparation has failures. Inspect {timing} and rebuild.")
 
 
 def train(args):
+    fit_start = time.perf_counter()
     if min(args.epochs, args.batch_size) < 1 or not 0 < args.train_fraction <= 1:
         raise ValueError("epochs and batch size must be positive; train fraction in (0, 1]")
     manifest = json.loads((args.cache / "manifest.json").read_text(encoding="utf-8"))
@@ -222,10 +272,13 @@ def train(args):
         torch.set_num_threads(args.cpu_threads)
     train_rows, val_rows, test_rows = get_splits(manifest["records"], classes, args.split_seed, args.train_fraction)
     args.out.mkdir(parents=True, exist_ok=False)
+    print(f"Loading {args.input} inputs for {len(train_rows)} training and {len(val_rows)} validation objects "
+          f"on {device}...", flush=True)
     load_start = time.perf_counter()
     train_set = load_inputs(args.cache, train_rows, args)
     val_set = load_inputs(args.cache, val_rows, args)
     load_seconds = time.perf_counter() - load_start
+    print(f"Inputs loaded in {load_seconds:.1f}s. Building {args.model} and preparing batches...", flush=True)
     train_loader = make_loader(train_set, args, device, shuffle=True)
     val_loader = make_loader(val_set, args, device)
     nclasses = len(classes)
@@ -248,11 +301,13 @@ def train(args):
     history, best_accuracy, best_epoch = [], -1.0, 0
     checkpoint = args.out / "best.pt"
     for epoch in range(1, args.epochs + 1):
+        print(f"Training epoch {epoch}/{args.epochs} ({len(train_loader)} batches)...", flush=True)
         model.train()
         loss_sum = torch.zeros((), device=device)
         synchronize(device)
         start = time.perf_counter()
-        for inputs, labels in train_loader:
+        last_progress = start
+        for batch_index, (inputs, labels) in enumerate(train_loader, start=1):
             inputs, labels = to_device(inputs, device), labels.to(device)
             if augment_points:
                 inputs = augment(inputs, aug_generator)
@@ -263,8 +318,14 @@ def train(args):
             optimizer.step()
             schedule.step()
             loss_sum += loss.detach() * len(labels)
+            now = time.perf_counter()
+            if now - last_progress >= 10:
+                print(f"  epoch {epoch}/{args.epochs}  batch {batch_index}/{len(train_loader)}  "
+                      f"elapsed {now - start:.1f}s", flush=True)
+                last_progress = now
         synchronize(device)
         seconds = time.perf_counter() - start
+        print(f"Validating epoch {epoch}/{args.epochs}...", flush=True)
         val = evaluate(model, val_loader, device, nclasses)
         accuracy = val["mean_class_accuracy"]
         history.append({
@@ -277,6 +338,7 @@ def train(args):
             torch.save(model.state_dict(), checkpoint)
         print(f"epoch {epoch:03d}  loss {history[-1]['train_loss']:.3f}  val macro accuracy {accuracy:.3f}  "
               f"train {seconds:.1f}s", flush=True)
+    print(f"Evaluating selected checkpoint from epoch {best_epoch}...", flush=True)
     model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
     result = {
         "config": vars(args) | {"cache": str(args.cache), "out": str(args.out)},
@@ -293,12 +355,16 @@ def train(args):
         "history": history,
         "validation": evaluate(model, val_loader, device, nclasses),
     }
+    synchronize(device)
+    result["fit_wall_seconds"] = time.perf_counter() - fit_start
     if args.test:
+        print("Loading and evaluating the test split...", flush=True)
         test_loader = make_loader(load_inputs(args.cache, test_rows, args), args, device)
         result["test"] = evaluate(model, test_loader, device, nclasses)
         print(f"test accuracy {result['test']['accuracy']:.4f}  "
               f"mean class accuracy {result['test']['mean_class_accuracy']:.4f}")
     (args.out / "metrics.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print(f"Saved checkpoint and metrics to {args.out}. Fit wall time {result['fit_wall_seconds']:.1f}s.", flush=True)
 
 
 def parser():

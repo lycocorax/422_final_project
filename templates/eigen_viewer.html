@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Laplacian eigenvector explorer</title>
+<style>
+:root { color-scheme: light; --ink:#192e3b; --muted:#65777f; --line:#dce3e4; --paper:#f4f6f3; --cell:#1f262b; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--paper); color:var(--ink); font:14px/1.5 system-ui,sans-serif; }
+header,main { max-width:1560px; margin:auto; padding:24px 32px; }
+header { padding-bottom:8px; }
+h1 { font-size:30px; font-weight:600; letter-spacing:-1px; margin:0 0 4px; }
+p { margin:6px 0; }
+button,select,input { font:inherit; }
+button,select { background:white; border:1px solid #bdcbce; border-radius:6px; padding:7px 10px; color:var(--ink); }
+button { cursor:pointer; }
+button:hover { background:#edf2ef; }
+button:focus-visible,select:focus-visible,canvas:focus-visible,input:focus-visible { outline:3px solid #e68a50; }
+label { font-size:12px; font-weight:600; display:flex; gap:7px; align-items:center; }
+.muted { color:var(--muted); font-size:12px; }
+.controls { display:flex; flex-wrap:wrap; gap:16px; align-items:center; background:white; padding:14px 18px; border:1px solid var(--line); border-radius:10px; }
+.legend { display:flex; gap:8px; align-items:center; font-size:12px; color:var(--muted); margin-left:auto; }
+.scale { width:160px; height:10px; border-radius:2px; }
+.panel { background:white; border:1px solid var(--line); border-radius:10px; padding:18px; margin-top:18px; overflow-x:auto; }
+.pager { display:flex; gap:8px; align-items:center; }
+.grid { display:grid; gap:6px; align-items:start; min-width:720px; }
+.mode-head { font-size:12px; font-weight:600; text-align:center; color:var(--muted); }
+.info { font-size:12px; overflow-wrap:anywhere; padding-right:6px; }
+.info strong { display:block; font-size:13px; }
+.cell canvas { display:block; width:100%; aspect-ratio:1; background:var(--cell); border-radius:6px; touch-action:none; cursor:grab; }
+.cell span { display:block; text-align:center; font-size:11px; color:var(--muted); font-variant-numeric:tabular-nums; }
+.missing { aspect-ratio:1; border-radius:6px; background:#e9edec; display:flex; align-items:center; justify-content:center; font-size:11px; color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Laplacian eigenvector explorer</h1>
+  <p id="context" class="muted"></p>
+</header>
+<main>
+  <div class="controls">
+    <label>Class <select id="category"></select></label>
+    <label>Coloring <select id="colormap">
+      <option value="diverging">Diverging (value)</option>
+      <option value="sign">Nodal domains (sign)</option>
+    </select></label>
+    <label>Point size <input id="size" type="range" min="0.6" max="4" step="0.2" value="1.6"></label>
+    <label><input id="sync" type="checkbox" checked> Sync rotation across objects</label>
+    <button id="reset">Reset view</button>
+    <div class="legend"><span>−max</span><span class="scale" id="scale"></span><span>+max</span></div>
+  </div>
+  <section class="panel">
+    <div class="pager"><button id="previous">Previous</button><span id="page"></span><button id="next">Next</button></div>
+    <p class="muted">Each row is one object; column j colors its points by eigenvector φ<sub>j</sub> (j = 1 is the first nonconstant mode, matching cached coefficient row j). Each mode is scaled by its largest magnitude. Signs follow prepare.py: the largest XYZ projection of each mode is positive. Drag any cloud to rotate; scroll to zoom.</p>
+    <div class="grid" id="grid"></div>
+  </section>
+</main>
+<script>
+"use strict";
+const DATA = /*__EIGEN_DATA__*/null;
+const $ = id => document.getElementById(id);
+const ROWS_PER_PAGE = 6;
+// Moreland's cool-warm diverging map; its light midpoint reads well on the dark cell background.
+const DIVERGING = [[59,76,192],[124,159,249],[221,221,221],[245,156,125],[180,4,38]];
+const BACKGROUND = [31,38,43];
+let page = 0, visible = [], cells = [], pending = false;
+const shared = {yaw:.6, pitch:-.25, zoom:1};
+const cameras = new Map();
+
+function camera(object) {
+  if ($("sync").checked) return shared;
+  if (!cameras.has(object)) cameras.set(object, {...shared});
+  return cameras.get(object);
+}
+function mix(a, b, t) { return a.map((v, i) => v + (b[i] - v) * t); }
+function color(value) {
+  if ($("colormap").value === "sign") return value >= 0 ? DIVERGING[4] : DIVERGING[0];
+  const x = (Math.max(-1, Math.min(1, value)) + 1) / 2 * (DIVERGING.length - 1);
+  const i = Math.min(DIVERGING.length - 2, Math.floor(x));
+  return mix(DIVERGING[i], DIVERGING[i + 1], x - i);
+}
+function legend() {
+  const stops = $("colormap").value === "sign"
+    ? "rgb(59,76,192) 0 50%,rgb(180,4,38) 50% 100%"
+    : DIVERGING.map(c => "rgb(" + c.join(",") + ")").join(",");
+  $("scale").style.background = "linear-gradient(90deg," + stops + ")";
+}
+
+function setupCanvas(canvas) {
+  const size = canvas.clientWidth, scale = window.devicePixelRatio || 1;
+  canvas.width = Math.round(size * scale); canvas.height = Math.round(size * scale);
+  const ctx = canvas.getContext("2d"); ctx.scale(scale, scale);
+  return {ctx, size};
+}
+function drawObject(object, entries) {
+  const cam = camera(object), cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  // Rotate and depth-sort once per object; every mode canvas reuses the same order.
+  const projected = object.points.map(([x, y, z], i) => {
+    const px = cy*x + sy*z, pz = -sy*x + cy*z;
+    return [px, cp*y - sp*pz, sp*y + cp*pz, i];
+  }).sort((a, b) => a[2] - b[2]);
+  const radius = Number($("size").value);
+  for (const {canvas, mode} of entries) {
+    const {ctx, size} = setupCanvas(canvas), values = object.modes[mode], s = size * .4 * cam.zoom;
+    ctx.clearRect(0, 0, size, size);
+    for (const [x, y, z, i] of projected) {
+      // Fade far points toward the background as a depth cue.
+      const c = mix(color(values[i]), BACKGROUND, .45 * (1 - (z + 1) / 2));
+      ctx.fillStyle = "rgb(" + c.map(Math.round).join(",") + ")";
+      ctx.fillRect(size/2 + x*s - radius/2, size/2 - y*s - radius/2, radius, radius);
+    }
+  }
+}
+function drawAll() {
+  pending = false;
+  const byObject = new Map();
+  for (const cell of cells) {
+    if (!byObject.has(cell.object)) byObject.set(cell.object, []);
+    byObject.get(cell.object).push(cell);
+  }
+  byObject.forEach((entries, object) => drawObject(object, entries));
+}
+function schedule() { if (!pending) { pending = true; requestAnimationFrame(drawAll); } }
+
+function attach(canvas, object) {
+  let previous = null;
+  canvas.onpointerdown = e => { previous = [e.clientX, e.clientY]; canvas.setPointerCapture(e.pointerId); };
+  canvas.onpointermove = e => {
+    if (!previous) return;
+    const cam = camera(object);
+    cam.yaw -= (e.clientX - previous[0]) * .012; cam.pitch += (e.clientY - previous[1]) * .012;
+    previous = [e.clientX, e.clientY]; schedule();
+  };
+  canvas.onpointerup = canvas.onpointercancel = () => { previous = null; };
+  canvas.onwheel = e => {
+    e.preventDefault();
+    const cam = camera(object);
+    cam.zoom = Math.max(.4, Math.min(4, cam.zoom * Math.exp(-e.deltaY * .001))); schedule();
+  };
+}
+
+function render() {
+  const pages = Math.max(1, Math.ceil(visible.length / ROWS_PER_PAGE));
+  page = Math.min(page, pages - 1);
+  $("page").textContent = "Page " + (page + 1) + " of " + pages + " · " + visible.length + " objects";
+  $("previous").disabled = page === 0; $("next").disabled = page >= pages - 1;
+  const grid = $("grid"); grid.replaceChildren(); cells = [];
+  grid.style.gridTemplateColumns = "150px repeat(" + DATA.modes + ",minmax(80px,1fr))";
+  grid.append(document.createElement("div"));
+  for (let j = 1; j <= DATA.modes; j++) {
+    const head = document.createElement("div"); head.className = "mode-head";
+    head.innerHTML = "φ<sub>" + j + "</sub>"; grid.append(head);
+  }
+  for (const object of visible.slice(page * ROWS_PER_PAGE, (page + 1) * ROWS_PER_PAGE)) {
+    const info = document.createElement("div"); info.className = "info";
+    const name = document.createElement("strong"); name.textContent = DATA.classes[object.label];
+    info.append(name, object.id, document.createElement("br"),
+      object.split + (object.components > 1 ? " · " + object.components + " components" : ""));
+    grid.append(info);
+    object.modes.forEach((values, mode) => {
+      if (values === null) {
+        const missing = document.createElement("div"); missing.className = "missing";
+        missing.textContent = "no mode"; grid.append(missing); return;
+      }
+      const cell = document.createElement("div"); cell.className = "cell";
+      const canvas = document.createElement("canvas");
+      canvas.setAttribute("aria-label", object.id + " eigenvector " + (mode + 1) + ", drag to rotate");
+      const caption = document.createElement("span");
+      caption.textContent = "λ = " + object.eigenvalues[mode].toFixed(2);
+      cell.append(canvas, caption); grid.append(cell);
+      attach(canvas, object); cells.push({canvas, object, mode});
+    });
+  }
+  schedule();
+}
+function filter() {
+  const value = $("category").value;
+  visible = DATA.objects.filter(o => value === "all" || o.label === Number(value));
+  page = 0; render();
+}
+
+function init() {
+  const unit = DATA.laplacian === "points" ? "unit-area" : "unit-weight";
+  $("context").textContent = DATA.objects.length + " objects from " + DATA.cache + " · " + DATA.laplacian +
+    " Laplacian of the raw samples (" + unit + " eigenvalues) · first " + DATA.modes + " nonconstant modes · " +
+    (DATA.objects[0] ? DATA.objects[0].points.length : 0) + " of " + DATA.point_count + " points shown" +
+    (DATA.cache_laplacian === DATA.laplacian ? "" : " · cache coefficients use the " + DATA.cache_laplacian + " Laplacian instead");
+  const used = [...new Set(DATA.objects.map(o => o.label))].sort((a, b) => a - b);
+  $("category").append(new Option("All classes", "all"), ...used.map(l => new Option(DATA.classes[l], l)));
+  $("category").onchange = filter;
+  $("colormap").onchange = () => { legend(); schedule(); };
+  $("size").oninput = schedule;
+  $("sync").onchange = () => { cameras.clear(); schedule(); };
+  $("reset").onclick = () => { Object.assign(shared, {yaw:.6, pitch:-.25, zoom:1}); cameras.clear(); schedule(); };
+  $("previous").onclick = () => { page--; render(); };
+  $("next").onclick = () => { page++; render(); };
+  window.addEventListener("resize", schedule);
+  legend(); filter();
+}
+init();
+</script>
+</body>
+</html>

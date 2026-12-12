@@ -23,20 +23,24 @@ import cache
 import models
 
 
+def point_operators(x, k):
+    dn = models.import_diffusion_net()
+    _, mass, _, evals, evecs, gradX, gradY = dn.geometry.compute_operators(
+        torch.from_numpy(x), torch.zeros((0, 3), dtype=torch.long), k,
+    )
+    gradX, gradY = gradX.coalesce(), gradY.coalesce()
+    if not torch.equal(gradX.indices(), gradY.indices()):
+        raise ValueError("gradient matrices have different sparsity")
+    return {"mass": mass.numpy(), "evals": evals.numpy(), "evecs": evecs.numpy(),
+            "grad_index": gradX.indices().numpy(), "gradX": gradX.values().numpy(), "gradY": gradY.values().numpy()}
+
+
 def compute(task):
     index, x, k = task
     torch.set_num_threads(1)
-    dn = models.import_diffusion_net()
     try:
         start = time.perf_counter()
-        _, mass, _, evals, evecs, gradX, gradY = dn.geometry.compute_operators(
-            torch.from_numpy(x), torch.zeros((0, 3), dtype=torch.long), k,
-        )
-        gradX, gradY = gradX.coalesce(), gradY.coalesce()
-        if not torch.equal(gradX.indices(), gradY.indices()):
-            raise ValueError("gradient matrices have different sparsity")
-        ops = {"mass": mass.numpy(), "evals": evals.numpy(), "evecs": evecs.numpy(),
-               "grad_index": gradX.indices().numpy(), "gradX": gradX.values().numpy(), "gradY": gradY.values().numpy()}
+        ops = point_operators(x, k)
         return index, ops, time.perf_counter() - start, None
     except Exception as exc:  # noqa: BLE001
         return index, None, 0.0, f"{type(exc).__name__}: {exc}"

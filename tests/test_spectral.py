@@ -1,4 +1,4 @@
-"""Checks of spectral.py against the analytic spectrum of a sphere (PLAN.md, section 11)."""
+"""Checks of spectral.py against the analytic spectrum of a sphere."""
 
 import sys
 from pathlib import Path

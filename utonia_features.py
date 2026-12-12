@@ -19,12 +19,18 @@ import cache
 import train
 
 
+def embed_objects(model, coords, normals, scale, grid_size):
+    colors = [np.zeros_like(c) for c in coords]
+    out = model.embed(coords, colors, normals, scale=scale, grid_size=grid_size)
+    return [torch.cat([f.mean(0), f.amax(0)]).cpu().numpy().astype(np.float32) for f in out]
+
+
 def main(args):
     import point_transformer_v3 as ptv3
 
     manifest = json.loads((args.cache / "manifest.json").read_text(encoding="utf-8"))
     device = train.pick_device(args.device)
-    model = ptv3.load(args.preset, device=device)
+    model = ptv3.load(args.preset, device=device, revision=args.revision)
     rows = manifest["records"]
     arrays = cache.open_cache(args.cache)
     feats, start = [None] * len(rows), time.perf_counter()
@@ -34,10 +40,9 @@ def main(args):
         for row in batch:
             coords.append(np.array(arrays["raw"][row["index"]], dtype=np.float32))
             normals.append(np.array(arrays["normal"][row["index"]], dtype=np.float32))
-        colors = [np.zeros_like(c) for c in coords]
-        out = model.embed(coords, colors, normals, scale=args.scale, grid_size=args.grid_size)
+        out = embed_objects(model, coords, normals, args.scale, args.grid_size)
         for row, f in zip(batch, out, strict=True):
-            feats[row["index"]] = torch.cat([f.mean(0), f.amax(0)]).cpu().numpy().astype(np.float32)
+            feats[row["index"]] = f
         if (i // args.batch_size) % 20 == 0:
             print(f"{i + len(batch)}/{len(rows)}  {time.perf_counter() - start:.0f}s", flush=True)
     seconds = time.perf_counter() - start
@@ -55,6 +60,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--preset", default="utonia", choices=["utonia", "utonia_small", "utonia_tiny"])
+    parser.add_argument("--revision", help="Hugging Face weight revision")
     parser.add_argument("--scale", type=float, help="coordinate scale before grid sampling (preset default: 0.5)")
     parser.add_argument("--grid-size", type=float, help="grid size after scaling (preset default: 0.01)")
     parser.add_argument("--batch-size", type=int, default=32)
