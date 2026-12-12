@@ -8,7 +8,6 @@ from pathlib import Path
 from time import perf_counter
 
 import numpy as np
-from scipy.sparse.csgraph import connected_components
 
 import spectral
 from run_modelnet_ablation import read_json, run
@@ -17,25 +16,8 @@ from visualize_shrec import checkpoint_predictions
 
 
 DATASETS = {"shrec11": "shrec11-ablation-k8", "modelnet40": "mn40-ablation-k8"}
-SOURCE = Path("runs/dna-heat-hks-quick-mode-sweep")
 TARGET = Path("runs/mlp-e200-mode-ablation")
-SWEEP = Path("runs/dna-heat-hks-e200-mode-sweep")
 FEATURES = tuple(name for name in ABLATION_FEATURES if "energy" not in name.split("-"))
-
-
-def projection(job):
-    index, points, budget = job
-    stiffness, mass = spectral.point_cloud_laplacian(points)
-    mass = mass / mass.sum()
-    ncomp, labels = connected_components(stiffness != 0, directed=False)
-    values, basis = spectral.eigenpairs(stiffness, mass, budget + ncomp, np.random.default_rng(index))
-    area = np.bincount(labels, weights=mass)
-    offsets = np.stack([np.bincount(labels, weights=mass * col) for col in points.T], axis=1)
-    centered = points - (offsets / area[:, None])[labels]
-    coeff = spectral.spectral_coeffs(centered, mass, basis[:, ncomp:])
-    pivot = np.argmax(np.abs(coeff), axis=1)
-    signs = np.where(coeff[np.arange(len(coeff)), pivot] < 0, -1, 1)
-    return (coeff * signs[:, None] / np.sqrt(mass.sum())).astype(np.float32), values[ncomp:]
 
 
 def prepare(dataset, ks, workers):
@@ -43,41 +25,33 @@ def prepare(dataset, ks, workers):
     original = read_json(base / "manifest.json")
     points = np.load(base / "arrays/raw.npy", mmap_mode="r")
     caches = {k: TARGET / dataset / f"cache-k{k}" for k in ks}
-    budget = max(64, *ks)
     pending = {k: cache for k, cache in caches.items() if not (cache / "manifest.json").exists()}
     if not pending:
         return
-    source_dna = {
-        k: np.load(SOURCE / dataset / f"cache-k{k}/arrays/shape_dna.npy", mmap_mode="r")
+    buffers = {
+        k: {name: np.empty((len(points), *shape), dtype=np.float32) for name, shape in {
+            "coeff": (k, 3), "eigenvalues": (k,), "shape_dna": (k,),
+            "heat_trace": (16,), "hks": (48,),
+        }.items()}
         for k in pending
     }
-    coeffs = np.empty((len(points), budget, 3), dtype=np.float32)
-    eigenvalues = np.empty((len(points), budget), dtype=np.float32)
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        jobs = ((i, x, budget) for i, x in enumerate(points))
-        for i, (coeff, values) in enumerate(pool.map(projection, jobs, chunksize=16)):
-            coeffs[i] = coeff
-            eigenvalues[i] = values
-            for k, dna in source_dna.items():
-                actual = np.log(np.maximum(values[:k], 1e-12)).astype(np.float32)
-                if not np.allclose(actual, dna[i], atol=1e-6, rtol=1e-6):
-                    raise ValueError(f"Original sweep spectrum mismatch at {dataset}, k={k}, row {i}")
+        jobs = ((i, x, tuple(pending)) for i, x in enumerate(points))
+        for i, result in enumerate(pool.map(measure_shape, jobs, chunksize=16)):
+            for k, fields in result.items():
+                for name, values in fields.items():
+                    buffers[k][name][i] = values
             if (i + 1) % 1000 == 0 or i + 1 == len(points):
                 print(f"{dataset}: {i + 1}/{len(points)} objects", flush=True)
     for k, cache in pending.items():
         arrays = cache / "arrays"
         arrays.mkdir(parents=True, exist_ok=True)
-        np.save(arrays / "coeff.npy", coeffs[:, :k])
-        np.save(arrays / "eigenvalues.npy", eigenvalues[:, :k])
-        for name in ("shape_dna", "heat_trace", "hks"):
-            target = arrays / f"{name}.npy"
-            source = SOURCE / dataset / f"cache-k{k}/arrays/{name}.npy"
-            if not target.exists():
-                os.link(source, target)
+        for name, values in buffers[k].items():
+            np.save(arrays / f"{name}.npy", values)
         if not (arrays / "raw.npy").exists():
             os.link(base / "arrays/raw.npy", arrays / "raw.npy")
-        # This is a derived cache. The original mesh-cache duration does not time this build.
-        manifest = {**original, "k": [k], "wall_seconds": None, "solve_budget": budget}
+        # This derived cache has its own separately measured preparation cost.
+        manifest = {**original, "k": [k], "wall_seconds": None, "solve_budget": 64}
         (cache / "manifest.json").write_text(json.dumps(manifest))
 
 
@@ -180,10 +154,6 @@ def update_viewers(dataset, ks):
         for k in ks:
             for feature in FEATURES:
                 path_run = checkpoints / f"mlp-{feature}-k{k}-s42"
-                if feature == "dna-heat-hks" and not (path_run / "metrics.json").exists():
-                    saved = SWEEP / dataset / f"k{k}"
-                    if (saved / "metrics.json").exists():
-                        path_run = saved
                 if not (path_run / "metrics.json").exists():
                     continue
                 metrics = read_json(path_run / "metrics.json")

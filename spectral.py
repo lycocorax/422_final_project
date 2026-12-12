@@ -1,6 +1,6 @@
 """Spectral operators and shape features for triangle meshes.
 
-Conventions (see PLAN.md, section 4):
+Conventions:
 - Laplacians are returned as a stiffness matrix C (sparse, PSD) and lumped
   vertex areas M (n,). The generalized eigenproblem is C phi = lam M phi and
   eigenvectors satisfy phi^T diag(M) phi = I.

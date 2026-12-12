@@ -1,4 +1,4 @@
-"""Classifiers for the spectral and point-cloud inputs (PLAN.md, section 7).
+"""Classifiers for the spectral and point-cloud inputs.
 
 Every model maps a batch to logits (B, classes). Point models take (B, N, 3)
 coordinates; vector models take (B, D); the spectral token transformer takes

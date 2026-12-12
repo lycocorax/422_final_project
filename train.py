@@ -1,6 +1,6 @@
 """Train one classifier on a prepared cache and evaluate the validation-selected weights.
 
---model picks the network and --input the representation (PLAN.md, sections 6-7):
+--model picks the network and --input the representation:
 
   point models  pointnet, pointnet2, dgcnn, transformer, ptv3   inputs: raw, recon
   vector models mlp, linear                                     inputs: coeff, coeff-dna, dna, heat, hks,
