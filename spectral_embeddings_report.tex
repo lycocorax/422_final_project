@@ -131,7 +131,7 @@ On SHREC11, DNA + heat + HKS led at every tested mode count, rising from 78.0\% 
 
 
 \subsection{Paired rigid rotations}
-To test sensitivity to orientation directly, we kept the checkpoints fixed and applied one independent uniform random rotation from \(\mathrm{SO}(3)\) to each cloud. We used all 300 SHREC test clouds and a random subset of 300 ModelNet40 validation clouds, drawn without replacement. The random generator was initialized with seed 2026 for each dataset. Rotations were generated with SciPy's \texttt{Rotation.random} after subset selection. We rotated cached XYZ about the origin, kept the sampled points and their indices fixed, and recomputed the robust operators and descriptors both before and after rotation. Each eigensolver used the cache row index as its random seed on both sides of the pair. The predictions on original-frame recomputations agreed with cached inputs for all but one prediction across the evaluated model--shape pairs. The diagnostic used existing models without retraining or test-time voting.
+To test sensitivity to orientation directly, we kept the checkpoints fixed and applied one independent uniform random rotation from \(\mathrm{SO}(3)\) to each cloud. We used all 300 SHREC test clouds with the original eight-mode checkpoints and a random subset of 300 ModelNet40 validation clouds with the current checkpoints. The random generator was initialized with seed 2026 for each dataset. Rotations were generated with SciPy's \texttt{Rotation.random} after subset selection. We rotated cached XYZ about the origin, kept the sampled points and their indices fixed, and recomputed the robust operators and descriptors both before and after rotation. Each eigensolver used the cache row index as its random seed on both sides of the pair.
 
 \begin{table}[htbp]
 \centering
@@ -150,7 +150,8 @@ MLP: HKS & 74.0 & 74.0 & 99.3\\
 \addlinespace
 \multicolumn{4}{@{}l}{\emph{ModelNet40 validation subset}}\\
 PointNet-style (XYZ) & 90.3 & 5.0 & 4.7\\
-MLP: coefficients & 73.0 & 14.0 & 14.7\\
+MLP: coefficients + DNA + HKS (\(k=16\)) & 78.3 & 30.3 & 28.7\\
+MLP: DNA + heat + HKS (\(k=64\)) & 70.7 & 71.3 & 98.3\\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -216,7 +217,7 @@ Coeff. + DNA + Heat + HKS & 67.67 & 54.00 & -13.67 & 74.68 & 70.38 & -4.29 \\
 A short spectral embedding preserved enough object geometry to classify deformed SHREC11 shapes substantially better than the tested scratch-trained XYZ baselines. The clearest ablation result is the consistent value of HKS and Shape-DNA. The ModelNet40 results delimit that conclusion. Point-processing models with access to local or orientation-dependent cues outperformed the measured compact vectors on its held-out split. The paired operator control shows how the choice of spectral operator and feature scaling affects what a small vector retains. For robotics, the evidence supports using spectral summaries as inputs to recognition when intrinsic geometry is informative, with live preprocessing cost and the need for pose and local geometry considered at the downstream task boundary.
 
 \paragraph{Experiment provenance.}
-The latest weighted checkpoints and benchmarks come from \texttt{runs/mlp-e200-mode-ablation}. The two test viewers and \texttt{results/test-run-summary.csv} preserve the displayed metrics. The original paired eight-mode operator control is reported in \texttt{results/laplacian-ablation-comparison.csv}. The rotation diagnostic uses the earlier fixed checkpoints and recomputes descriptors before and after rotation.
+The latest weighted checkpoints and benchmarks come from \texttt{runs/mlp-e200-mode-ablation}. The two test viewers and \texttt{results/test-run-summary.csv} preserve the displayed metrics. The original paired eight-mode operator control is reported in \texttt{results/laplacian-ablation-comparison.csv}. The current ModelNet40 rotation diagnostic is reported in \texttt{results/paired-rotation-modelnet40.csv}.
 
 \begin{thebibliography}{9}
 \bibitem{qi} C. R. Qi, H. Su, K. Mo, and L. J. Guibas. PointNet: Deep Learning on Point Sets for 3D Classification and Segmentation. CVPR, 2017. \href{https://arxiv.org/abs/1612.00593}{arXiv:1612.00593}.

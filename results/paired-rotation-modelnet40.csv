@@ -1,0 +1,4 @@
+configuration,checkpoint,shapes,seed,original_accuracy,rotated_accuracy,prediction_agreement
+PointNet,runs/mn40-e200-ablation/pointnet-raw-k8-s42,300,2026,0.9033333333333333,0.05,0.04666666666666667
+Coefficients + DNA + HKS (k = 16),runs/mlp-e200-mode-ablation/modelnet40/checkpoints/mlp-coeff-dna-hks-k16-s42,300,2026,0.7833333333333333,0.30333333333333334,0.2866666666666667
+DNA + heat + HKS (k = 64),runs/mlp-e200-mode-ablation/modelnet40/checkpoints/mlp-dna-heat-hks-k64-s42,300,2026,0.7066666666666667,0.7133333333333334,0.9833333333333333

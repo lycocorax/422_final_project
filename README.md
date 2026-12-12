@@ -9,7 +9,8 @@ Open the standalone [SHREC11 test viewer](results/shrec-test-viewer.html) or [Mo
 - [Current test-run summary](results/test-run-summary.csv) contains all 156 displayed runs, including GPU fit and CPU inference timing.
 - [Paired Laplacian comparison](results/laplacian-ablation-comparison.csv) records the original matched eight-mode operator control. Its weighted caches were solved at eight modes. The later sweep solves at 64 before truncation.
 - [Independent mesh preprocessing benchmark](results/preprocessing-benchmark.csv) measures 120 meshes per dataset for the reported configurations.
-- [Research report](spectral_embeddings_report.tex), [result figures](results/hypothesis-figures), [sample shapes](results/slide-objects), and [eigenvector slides](results/slide-eigenvectors).
+- [Research report](spectral_embeddings_report.tex), [result figures](results/slides_img/hypothesis-figures), [sample shapes](results/slides_img/pointcloud-vis), and [eigenvector slides](results/slides_img/eigenvector-vis).
+- [ModelNet40 paired rotation diagnostic](results/paired-rotation-modelnet40.csv) evaluates the current checkpoints on a fixed 300-shape validation subset. Its accuracies use that subset.
 
 | Dataset | Best weighted spectral MLP | Held-out accuracy | Frozen Utonia |
 |---|---|---:|---:|
@@ -49,7 +50,7 @@ for dataset in shrec11 modelnet40; do
 done
 ```
 
-The export stage updates the checked-in test HTMLs in place, reusing the point previews and compatible baseline results. Run `python plot_results.py` to regenerate the current accuracy, timing and mode-count figures from the CSVs. Compile the report with `pdflatex spectral_embeddings_report.tex` twice to resolve cross-references.
+The export stage updates the checked-in test HTMLs in place, reusing the point previews and compatible baseline results. Run `python plot_results.py` to regenerate the five hypothesis figures from the published CSVs. Compile the report with `pdflatex spectral_embeddings_report.tex` twice to resolve cross-references.
 
 To export a separate eigenvector viewer:
 
