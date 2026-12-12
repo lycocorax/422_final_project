@@ -25,39 +25,91 @@ The weighted sweep computes one 64-mode eigensolve per shape and uses the reques
 
 CPU inference is batch one and starts from sampled XYZ, with precomputed normals for Utonia. Weighted-sweep training preparation starts from sampled XYZ and includes the shared eigensolve and all descriptor groups. The prep duration is shared across all four mode counts and should be counted once per dataset. Older reference and graph rows use their original cache preparation measurements. PointNet's full-dataset sampling-only wall time was unmeasured, so its training prep and prep-plus-fit are blank.
 
-## Reproduction
+## Reproduce E0–E3 from a fresh clone
 
-Install `requirements.txt` in an environment with working PyTorch CUDA for training. Put the OFF meshes under `data/ModelNet40/<class>/{train,test}` and `data/shrec11/<class>/{train,test}`. Use `organize_shrec.py` to create the SHREC11 class layout and fixed seed-zero split from its raw meshes and category labels. For DiffusionNet, clone `https://github.com/nmwsharp/diffusion-net` into `.deps/diffusion-net`. Utonia requires pretrained weights.
+The checked-in [results folder](results) contains the published viewers, tables, figures and [data provenance](results/provenance). It includes the exact train, validation and test mesh IDs, preprocessing sample IDs, source archive checksums, and Utonia weight metadata. The viewers embed sampled preview points. The source meshes, feature caches and checkpoints are separate so the clone stays small and source data can be obtained under the original terms.
+
+Use Python 3.12 and a virtual environment. Install PyTorch with CUDA support for your workstation, then install the listed dependencies and check out DiffusionNet at the revision used for the experiments.
 
 ```sh
-python run_shrec.py --prepare --evaluate
-python prepare.py --root data/ModelNet40 --out data/mn40-ablation-k8 --points 1024 --k 8 --workers 4
-python run_modelnet_ablation.py
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+git clone https://github.com/nmwsharp/diffusion-net .deps/diffusion-net
+git -C .deps/diffusion-net checkout b1019b049597711d10259ce28250f7dfc4335a2b
 ```
 
-The ModelNet40 runner reuses existing PointNet, Utonia and DiffusionNet checkpoints and their cache under `runs/e200-*` and `data/mn40-points`. Use `--help` for runner options. The graph comparison expects dedicated `data/shrec11-graph-k8` and `data/mn40-graph-k8` caches built with `prepare.py --points 1024 --k 8 --laplacian points-graph`, then runs with `python run_graph_ablation.py shrec11 modelnet40`. The earlier runners can also train extra descriptor variants that are excluded from the current published figures.
+Get the original OFF files from [Princeton ModelNet40](https://modelnet.cs.princeton.edu/download.html) and the [NIST SHREC11 archive](https://catalog.data.gov/dataset/shrec11-track-shape-retrieval-on-non-rigid-3d-watertight-meshes). Extract ModelNet40 to `data/ModelNet40/<class>/{train,test}`. The SHREC archive contains two mesh ZIPs. Use `NonRigid/SHREC11_test_database_new.zip` and the `test.cla` classification file in `NonRigid/For_evaluation.zip`. The archive's `NonRigid/data.html` supplies the public password for the mesh ZIP. Then organize the files into the seed-zero 10/10 source split used here:
 
-After preparing the base caches, use the mode sweep runner for each dataset:
+```sh
+python organize_shrec.py --raw /path/to/extracted-off-files --categories /path/to/test.cla --out data/shrec11
+```
+
+Prepare, train, evaluate, and export both datasets with one command. The first Utonia run downloads the pinned pretrained weight revision. The default run uses CUDA; `--device cpu` can be used for small checks. Outputs include the two test viewers, summaries, rotation and operator-control CSVs, checkpoints and their numerical caches. Everything created by a rerun goes under the chosen output directory. Use a different `--out` for an independent rerun, or reuse the same directory to resume completed work.
 
 ```sh
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-for dataset in shrec11 modelnet40; do
-    python run_mode_ablation.py prepare "$dataset" --k 8 16 32 64
-    python run_mode_ablation.py train "$dataset" --k 8 16 32 64
-    python run_mode_ablation.py time-prep "$dataset" --k 8 16 32 64
-    python run_mode_ablation.py time-inference "$dataset" --k 8 16 32 64
-    python run_mode_ablation.py export "$dataset" --k 8 16 32 64
-done
+python run_experiments.py --experiments E0 E1 E2 E3 --out runs/my-reproduction
 ```
 
-The export stage updates the checked-in test HTMLs in place, reusing the point previews and compatible baseline results. Run `python plot_results.py` to regenerate the five hypothesis figures from the published CSVs. Compile the report with `pdflatex spectral_embeddings_report.tex` twice to resolve cross-references.
+| Experiment | What the command runs |
+|---|---|
+| E0 · H0/H1 | Trains PointNet, DiffusionNet, frozen Utonia with a linear head, and the weighted \(k=8\) DNA + heat trace + HKS MLP. Saves validation and test scores, fit timing, available prep costs, and batch-one CPU inference timing. E3 supplies the broader MLP grid used to choose the best MLP for the published comparisons. |
+| E1 · H2 | Evaluates the E0 checkpoints on the original and paired-rotated test objects on both datasets. The rotation preserves point identities, rotates normals, and rebuilds model-specific inputs. A separate command below reproduces the published fixed ModelNet40 validation subset. |
+| E2 · H3 | Trains all 15 feature combinations at \(k=8\) with the robust cotangent-weighted point operator and with the unweighted graph on the same neighbors. Both solve natively at eight modes. |
+| E3 · H4 | Trains all 15 weighted MLP feature combinations at \(k=8,16,32,64\) from a shared 64-mode solve. When both E2 and E3 are selected, the viewer displays the E3 weighted \(k=8\) entries and the E2 unweighted entries. The E2 CSV preserves the native-eight-mode paired comparison. |
 
-To export a separate eigenvector viewer:
+Use `--datasets`, `--models`, or `--features` to work on a subset. For example, this runs a small two-dataset workflow across all four stages. It is a wiring check, and its accuracies use truncated input data.
 
 ```sh
-python visualize_eigenvectors.py --cache data/shrec11-ablation-k8 --classes glasses horse --split test
+python run_experiments.py --out runs/smoke --device cpu --epochs 1 --limit-per-class 2 \
+  --models pointnet mlp --features dna-heat-hks --skip-timing
 ```
 
-Each column is a positive eigenmode scaled by its maximum absolute value. Use `--ids` to select exact mesh files and `--laplacian points-graph` to inspect the unweighted operator.
+Add `--predict` to include per-object predictions in the galleries. Without that flag the views use saved confusion matrices. Open `runs/my-reproduction/shrec11-test-viewer.html` or `runs/my-reproduction/modelnet40-test-viewer.html` locally. Source data can be elsewhere by passing `--shrec-root` and `--modelnet-root`.
 
-Datasets, numerical caches, training environments and checkpoints are stored locally outside Git.
+### Run your own evaluations
+
+Use any checkpoint directory with its matching cache. Drop `--end-to-end` to evaluate accuracy alone, or use `--split validation` to evaluate the validation split.
+
+```sh
+root=runs/my-reproduction
+python evaluate.py --run "$root/shrec11/E3/mlp-dna-heat-hks-k64" \
+  --cache "$root/shrec11/caches/mode-sweep/cache-k64" --split test \
+  --device cpu --cpu-threads 1 --end-to-end --inference-samples 30 --name my-eval
+```
+
+To build a separate viewer for your own set of runs, pass the checkpoint tree and the gallery cache explicitly. With `--additional-runs`, each checkpoint is evaluated against the cache recorded in its configuration and the exporter checks that the row identities match.
+
+```sh
+python visualize_shrec.py --runs "$root/shrec11/E3" \
+  --additional-runs "$root/shrec11/E2/graph" --cache "$root/shrec11/caches/weighted-k8" \
+  --out "$root/shrec11-mlp-viewer.html"
+```
+
+Run the published H2 protocol using the three ModelNet40 checkpoints below. This samples the same 300 validation objects and tests the same seeded rigid rotations used for the published figure.
+
+```sh
+root=runs/my-reproduction/modelnet40
+python evaluate_rotation.py --run "$root/E0/pointnet-raw" "$root/E3/mlp-coeff-dna-hks-k16" \
+  "$root/E3/mlp-dna-heat-hks-k64" --out runs/my-reproduction/paired-rotation-modelnet40-validation.csv
+```
+
+The independent H1 mesh preparation benchmark is available separately:
+
+```sh
+python benchmark_preprocessing.py --out runs/my-reproduction/preprocessing \
+  --dataset shrec11 data/shrec11 runs/my-reproduction/shrec11/caches/weighted-k8 \
+  --dataset modelnet40 data/ModelNet40 runs/my-reproduction/modelnet40/caches/weighted-k8
+```
+
+Run `python plot_results.py` to regenerate the five published hypothesis figures. After a full rerun with CPU timing and the paired validation diagnostic, add `--results runs/my-reproduction` to generate the figures from your own rerun. Compile the report with two passes of `pdflatex spectral_embeddings_report.tex`.
+
+### Viewer templates
+
+The two root-level HTML files were templates. They now live under `templates/`, where the exporters load them and embed run and shape data. Open the generated HTMLs instead. To create an eigenvector viewer from an E0 cache:
+
+```sh
+python visualize_eigenvectors.py --cache runs/my-reproduction/shrec11/caches/weighted-k8 \
+  --classes glasses horse --split test --out runs/my-reproduction/shrec11-eigenvectors.html
+```

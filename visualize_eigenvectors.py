@@ -89,7 +89,7 @@ def build_payload(args):
 
 def main(args):
     payload = build_payload(args)
-    template = Path(__file__).with_name("eigen_viewer.html").read_text(encoding="utf-8")
+    template = (Path(__file__).parent / "templates/eigen_viewer.html").read_text(encoding="utf-8")
     encoded = json.dumps(payload, separators=(",", ":"), allow_nan=False).replace("<", chr(92) + "u003c")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(template.replace("/*__EIGEN_DATA__*/null", encoded), encoding="utf-8")
@@ -98,8 +98,8 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--cache", type=Path, default=Path("data/shrec11-ablation-k8"))
-    parser.add_argument("--out", type=Path, default=Path("results/eigenvectors.html"))
+    parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--out", type=Path, default=Path("runs/eigenvectors.html"))
     parser.add_argument("--modes", type=int, default=8, help="positive modes per object (first nonconstant = 1)")
     parser.add_argument("--classes", nargs="+", help="class names to include (default: all)")
     parser.add_argument("--per-class", type=int, default=2, help="objects per class")

@@ -76,9 +76,13 @@ def build_payload(args):
     if manifest["failures"]:
         raise ValueError("Review cache failures before visualizing a partial dataset")
     additional = getattr(args, "additional_runs", [])
-    candidates = sorted(args.runs.rglob("metrics.json"))
-    for root in additional:
-        candidates.extend(sorted(root.rglob("metrics.json")))
+    explicit_paths = getattr(args, "metrics_paths", None)
+    use_run_cache = bool(additional or explicit_paths or getattr(args, "use_run_cache", False))
+    candidates = explicit_paths
+    if candidates is None:
+        candidates = sorted(args.runs.rglob("metrics.json"))
+        for root in additional:
+            candidates.extend(sorted(root.rglob("metrics.json")))
     if not candidates:
         raise ValueError(f"No completed runs found under {args.runs}")
     timings = reported_timings(args.timing_table)
@@ -93,7 +97,7 @@ def build_payload(args):
             "energy" in config["input"].split("-") or config["input"] in {"all", "invariant"}
         ):
             continue
-        run_cache = Path(config["cache"]) if additional else args.cache
+        run_cache = Path(config["cache"]) if use_run_cache else args.cache
         cache_key = run_cache.resolve()
         if cache_key not in manifests:
             run_manifest = json.loads((run_cache / "manifest.json").read_text(encoding="utf-8"))
@@ -162,12 +166,19 @@ def build_payload(args):
                 "cpu_p50_ms": latency["median_seconds"] * 1000,
                 "cpu_p95_ms": latency["p95_seconds"] * 1000,
             }
+        prep_path = path.parent / "training-prep.json"
+        if prep_path.exists():
+            prep = json.loads(prep_path.read_text(encoding="utf-8"))
+            reported = {**(reported or {}), "prep_seconds": prep["wall_seconds"],
+                        "total_seconds": prep["wall_seconds"] + fit_seconds,
+                        "prep_scope": prep["input_boundary"]}
         if reported is not None and config["model"] == "pointnet":
             reported = {key: value for key, value in reported.items()
                         if key not in {"prep_seconds", "total_seconds"}}
         models.append({
             "name": path.parent.name, "model": config["model"], "input": config["input"],
-            "seed": config["seed"], "k": config.get("k"), "matrix": matrix.tolist(),
+            "seed": config["seed"], "k": config.get("k") if config["model"] == "mlp" else None,
+            "matrix": matrix.tolist(),
             "predictions": predictions, "parameters": metrics.get("parameters"),
             "float_inputs": metrics.get("float_inputs"),
             "fit_seconds": fit_seconds, "training_seconds": metrics.get("training_seconds"),
@@ -190,22 +201,27 @@ def build_payload(args):
 
 
 def main(args):
-    payload = build_payload(args)
-    template = Path(__file__).with_name("shrec_viewer.html").read_text(encoding="utf-8")
+    write_viewer(build_payload(args), args.out)
+
+
+def write_viewer(payload, out):
+    template = (Path(__file__).parent / "templates/shrec_viewer.html").read_text(encoding="utf-8")
     encoded = json.dumps(payload, separators=(",", ":"), allow_nan=False).replace("<", chr(92) + "u003c")
     output = template.replace("/*__SHREC_DATA__*/null", encoded)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(output, encoding="utf-8")
-    print(f"Saved {len(payload['runs'])} runs and {len(payload['objects'])} shapes to {args.out}", flush=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(output, encoding="utf-8")
+    print(f"Saved {len(payload['runs'])} runs and {len(payload['objects'])} shapes to {out}", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cache", type=Path, default=Path("data/shrec11-ablation-k8"))
-    parser.add_argument("--runs", type=Path, default=Path("runs/shrec-e200-ablation"))
+    parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--runs", type=Path, required=True)
     parser.add_argument("--additional-runs", type=Path, nargs="+", default=[],
                         help="add runs evaluated on their own matched caches")
-    parser.add_argument("--out", type=Path, default=Path("results/shrec-test-viewer.html"))
+    parser.add_argument("--use-run-cache", action="store_true",
+                        help="use each checkpoint's recorded input cache and --cache for the gallery")
+    parser.add_argument("--out", type=Path, default=Path("runs/test-viewer.html"))
     parser.add_argument("--split", choices=["validation", "test"], default="test")
     parser.add_argument("--timing-table", type=Path, help="include published timing from the SHREC ablation LaTeX table")
     parser.add_argument("--predict", action="store_true", help="attach per-object checkpoint predictions")

@@ -30,7 +30,7 @@ def main(args):
 
     manifest = json.loads((args.cache / "manifest.json").read_text(encoding="utf-8"))
     device = train.pick_device(args.device)
-    model = ptv3.load(args.preset, device=device)
+    model = ptv3.load(args.preset, device=device, revision=args.revision)
     rows = manifest["records"]
     arrays = cache.open_cache(args.cache)
     feats, start = [None] * len(rows), time.perf_counter()
@@ -60,6 +60,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--preset", default="utonia", choices=["utonia", "utonia_small", "utonia_tiny"])
+    parser.add_argument("--revision", help="Hugging Face weight revision")
     parser.add_argument("--scale", type=float, help="coordinate scale before grid sampling (preset default: 0.5)")
     parser.add_argument("--grid-size", type=float, help="grid size after scaling (preset default: 0.01)")
     parser.add_argument("--batch-size", type=int, default=32)

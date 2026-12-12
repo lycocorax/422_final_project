@@ -75,7 +75,8 @@ def end_to_end_latency(model, args, manifest, rows, device, count):
         from utonia_features import embed_objects
 
         metadata = json.loads((args.cache / "arrays" / f"utonia_{args.utonia}.json").read_text(encoding="utf-8"))
-        encoder = ptv3.load(metadata["preset"], device=device)
+        revision = metadata.get("weights", {}).get("backbone", {}).get("revision")
+        encoder = ptv3.load(metadata["preset"], device=device, revision=revision)
         normals = [np.array(arrays["normal"][row["index"]], dtype=np.float32) for row in rows]
 
         def prepare_input(x, normal):

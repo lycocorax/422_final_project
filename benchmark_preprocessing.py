@@ -19,10 +19,6 @@ from diffusion_ops import point_operators
 from utonia_features import embed_objects
 
 
-DATASETS = {
-    "shrec11": (Path("data/shrec11"), Path("data/shrec11-ablation-k8")),
-    "modelnet40": (Path("data/ModelNet40"), Path("data/mn40-ablation-k8")),
-}
 K = 8
 
 
@@ -139,17 +135,17 @@ def main(args):
     records = []
     samples = {}
     with get_context("spawn").Pool(args.workers) as pool:
-        for dataset, (root, cache) in DATASETS.items():
+        for dataset, mesh_root, cache_root in args.dataset:
+            root, cache = Path(mesh_root), Path(cache_root)
             manifest = json.loads((cache / "manifest.json").read_text())
             if manifest["k"] != [K] or manifest["points"] != 1024 or manifest["failures"]:
                 raise ValueError(f"Unexpected cache settings in {cache}")
             meshes = sample_meshes(manifest, args.meshes)
             samples[dataset] = meshes
             metadata_path = cache / "arrays" / "utonia_utonia.json"
-            if dataset == "modelnet40":
-                metadata_path = Path("data/mn40-points/arrays/utonia_utonia.json")
             metadata = json.loads(metadata_path.read_text())
-            encoder = ptv3.load(metadata["preset"], device=device)
+            revision = metadata.get("weights", {}).get("backbone", {}).get("revision")
+            encoder = ptv3.load(metadata["preset"], device=device, revision=revision)
             # Warm worker imports and file cache uniformly, without retaining features.
             list(pool.imap(process, [(root, mesh, "pointnet", "raw") for mesh in meshes], chunksize=4))
             for i in np.random.default_rng(42).permutation(len(jobs)):
@@ -172,6 +168,8 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=Path("runs/preprocessing-benchmark"))
+    parser.add_argument("--dataset", nargs=3, action="append", required=True,
+                        metavar=("NAME", "MESH_ROOT", "CACHE"), help="repeat for each dataset")
     parser.add_argument("--meshes", type=int, default=120, help="meshes per dataset, evenly split between train and test")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda", help="Utonia encoder device")

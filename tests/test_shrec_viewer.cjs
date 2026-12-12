@@ -54,7 +54,7 @@ const data = {
       predictions: [0,0,1,1,2,2]}
   ]
 };
-const template = fs.readFileSync(path.join(__dirname, "..", "shrec_viewer.html"), "utf8");
+const template = fs.readFileSync(path.join(__dirname, "..", "templates", "shrec_viewer.html"), "utf8");
 const html = template.replace("/*__SHREC_DATA__*/null", JSON.stringify(data));
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 new vm.Script(script).runInContext(context);

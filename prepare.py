@@ -116,9 +116,9 @@ def spectrum(X, C, M, k, rng, features):
 
 
 def perturbation(spec):
-    """Parse --perturb: none, rotate, noise:<sigma> or holes:<radius>."""
+    """Parse independent sampling perturbations or a paired rotation seed."""
     kind, _, value = spec.partition(":")
-    if kind not in ("none", "rotate", "noise", "holes") or (kind in ("noise", "holes")) != bool(value):
+    if kind not in ("none", "rotate", "paired-rotate", "noise", "holes") or (kind in ("paired-rotate", "noise", "holes")) != bool(value):
         raise ValueError(f"unknown perturbation {spec!r}; use none, rotate, noise:<sigma> or holes:<radius>")
     return kind, float(value) if value else 0.0
 
@@ -149,6 +149,11 @@ def process(task):
         if kind == "noise":
             raw = raw + amount * rng.standard_normal(raw.shape)
         samples = {"raw": raw, "normal": face_normals(xyz, selected)}
+        if kind == "paired-rotate":
+            rotation_seed = np.random.default_rng([int(amount), seed])
+            matrix = Rotation.random(random_state=rotation_seed).as_matrix()
+            samples = {name: array @ matrix.T for name, array in samples.items()}
+            raw = samples["raw"]
         sample_seconds = time.perf_counter() - start
 
         start = time.perf_counter()
